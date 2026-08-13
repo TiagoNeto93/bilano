@@ -3,7 +3,7 @@ contact_links:
   - name: Windows warned me / my antivirus flagged it
     url: https://github.com/TiagoNeto93/bilano#install
     about: >
-      Expected — the exe isn't code-signed. Choose More info, then Run anyway,
+      Expected, since the exe isn't code-signed. Choose More info, then Run anyway,
       and allow the folder in your antivirus if it quarantined the file.
   - name: Try it before you download
     url: https://tiagoneto93.github.io/bilano/

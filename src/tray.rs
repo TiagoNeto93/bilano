@@ -29,8 +29,8 @@ use crate::icon;
 const STEP: f32 = 0.1;
 const WINDOW_TITLE: PCWSTR = w!("Bilano");
 
-/// Reveal the main window (find it by title — works across processes and while
-/// hidden). Returns whether the window was found.
+/// Reveal the main window. Found by title, which works across processes and
+/// while hidden. Returns whether the window was found.
 pub fn show_window() -> bool {
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), WINDOW_TITLE) {
@@ -69,9 +69,9 @@ pub fn spawn(
     thread::spawn(move || unsafe {
         let mut tray = Some(
             TrayIconBuilder::new()
-                // Tooltip only — the *window* title must stay exactly "Bilano",
+                // Tooltip only. The *window* title must stay exactly "Bilano",
                 // since find/show/hide and single-instance match on it.
-                .with_tooltip(concat!("Bilano v", env!("CARGO_PKG_VERSION"), " — game vs chat balance"))
+                .with_tooltip(concat!("Bilano v", env!("CARGO_PKG_VERSION"), " · game vs chat balance"))
                 .with_menu_on_left_click(false) // left-click opens UI; right-click shows menu
                 .with_icon(tray_icon::Icon::from_rgba(icon::rgba(32), 32, 32).expect("icon"))
                 .build()

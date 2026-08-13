@@ -9,7 +9,7 @@ body:
         per-app volumes through the Windows audio API rather than creating a
         virtual audio device, which is why it's a single 3 MB exe with nothing to
         install. Ideas that would require a driver or an installer are very
-        unlikely to happen — but say so anyway if it's the right idea.
+        unlikely to happen, but say so anyway if it's the right idea.
 
   - type: textarea
     id: problem

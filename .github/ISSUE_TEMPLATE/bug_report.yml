@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for taking the time. The fields below are the ones that usually
-        decide whether a problem can be reproduced — most Bilano bugs turn out to
+        decide whether a problem can be reproduced. Most Bilano bugs turn out to
         depend on the specific machine rather than the code.
 
         **Found a security problem?** Please report it privately instead:
@@ -73,7 +73,7 @@ body:
       label: Antivirus / security software
       description: >
         Relevant more often than you'd think. Bilano is unsigned, and some
-        products quarantine it silently — which looks like "it won't launch"
+        products quarantine it silently, which looks like "it won't launch"
         rather than a warning.
       placeholder: Windows Defender only / Norton 360 / none
 
@@ -83,8 +83,8 @@ body:
       label: Your config (optional)
       description: >
         Contents of `%APPDATA%\bilano\config.json`. Useful for tagging and
-        per-app volume bugs. Note it lists the executable names of apps you run —
-        remove any you'd rather not post.
+        per-app volume bugs. Note it lists the executable names of apps you run,
+        so remove any you'd rather not post.
       render: json
 
   - type: checkboxes

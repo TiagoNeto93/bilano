@@ -6,7 +6,7 @@ before you report something.
 
 ## Supported versions
 
-Only the **latest release** is supported. There are no backports — if a fix is
+Only the **latest release** is supported. There are no backports; if a fix is
 needed, it ships in the next version.
 
 ## Reporting a vulnerability
@@ -33,10 +33,10 @@ small, but these are in scope:
 
 - Anything that lets another process or user **escalate privileges** or run code
   through Bilano.
-- Mishandling of `%APPDATA%\bilano\config.json` — it's parsed at startup, so a
+- Mishandling of `%APPDATA%\bilano\config.json`. It's parsed at startup, so a
   crafted config that does more than fail to load is worth reporting.
 - The **`HKCU\...\Run` autostart entry** pointing somewhere it shouldn't.
-- The **release pipeline** — anything that could get a binary published that
+- The **release pipeline**: anything that could get a binary published that
   wasn't built from this repository's source.
 
 Out of scope, because they're expected behaviour rather than defects:
@@ -44,8 +44,8 @@ Out of scope, because they're expected behaviour rather than defects:
 - **SmartScreen warnings and antivirus flags.** The exe isn't code-signed (a
   certificate costs more per year than this project will ever make), and unsigned
   binaries get flagged. See below for how to verify what you downloaded instead.
-- **Bilano changing other applications' volumes.** That is the entire feature —
-  it adjusts per-app levels through the Windows Core Audio API and restores them
+- **Bilano changing other applications' volumes.** That is the entire feature.
+  It adjusts per-app levels through the Windows Core Audio API and restores them
   on quit.
 - Findings from an automated scanner with no accompanying explanation of impact.
 
@@ -65,5 +65,5 @@ Get-FileHash .\Bilano-vX.Y.Z-win64.zip -Algorithm SHA256
 ```
 
 Compare that against the file on the release page. If you'd rather trust nothing
-at all, [build it from source](README.md#build-from-source) — it's one
+at all, [build it from source](README.md#build-from-source). It's one
 `cargo build --release`.
