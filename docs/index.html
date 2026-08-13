@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bilano — one dial between your game and your friends</title>
+<title>Bilano: one dial between your game and your friends</title>
 <meta name="description" content="A free 3 MB Windows app. One dial balances game audio against voice chat. No drivers, no installer.">
 
 <meta property="og:type" content="website">
-<meta property="og:title" content="Bilano — one dial between your game and your friends">
+<meta property="og:title" content="Bilano: one dial between your game and your friends">
 <meta property="og:description" content="Drag toward Game and voice chat fades down. Drag toward Chat and the game does. Free, 3 MB, no drivers.">
 <meta property="og:image" content="https://tiagoneto93.github.io/bilano/screenshot.png">
 <meta property="og:url" content="https://tiagoneto93.github.io/bilano/">
@@ -17,9 +17,10 @@
 
 <style>
 :root{
-  --ink:#101114;      /* page — a shade under the app's own background */
+  --ink:#101114;      /* page: a shade under the app's own background */
   --panel:#16171A;    /* the app's window fill, Color32::from_rgb(22,23,26) */
   --row:#1C1C1C;      /* the app's row fill, Color32::from_gray(28) */
+  --row-idle:#181818; /* an idle row's fill, Color32::from_gray(24) */
   --line:#26282E;
   --text:#E1E1E1;     /* the app's override_text_color, gray(225) */
   --dim:#8A8F98;
@@ -37,8 +38,8 @@ body{
   font-family:var(--sans);font-size:16px;line-height:1.6;
   -webkit-font-smoothing:antialiased;overflow-x:clip;
 }
-/* Grid/flex children default to min-width:auto — for replaced elements that is
-   their intrinsic width, which forces overflow on narrow screens. */
+/* Grid/flex children default to min-width:auto, which for replaced elements is
+   their intrinsic width, and that forces overflow on narrow screens. */
 .two>*,.hero>*{min-width:0}
 .wrap{width:min(100% - 2.5rem,68rem);margin-inline:auto}
 
@@ -142,7 +143,7 @@ a{color:var(--text)}
 .hint1{text-align:center;font-size:10px;color:#787878;margin:4px 0 0}
 .hint2{font-size:10px;color:#737373;margin:10px 0 8px}
 
-/* section headers — the part that was missing: CHAT · n / GAME · n */
+/* section headers, the part that was missing: CHAT · n / GAME · n */
 .sec{display:flex;align-items:baseline;gap:.35rem;margin:0 0 3px}
 .sec b{font-size:11px;font-weight:700}
 .sec b.c{color:var(--chat)}
@@ -156,7 +157,25 @@ a{color:var(--text)}
 .rline{display:flex;align-items:center;gap:6px}
 .rline+.rline{margin-top:4px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--game);flex:none}
-.dot.idle{background:#505050}
+.dot.idle{background:#484848}
+/* an idle row (app not running, listed only because its settings are saved) is
+   greyed out. Compositing the contents at 45% over the darker card equals the
+   app's own blend (IDLE_FADE = 0.55 toward gray(24)); the status dot is held at
+   full strength, exactly as in main.rs. */
+.row.idle{background:var(--row-idle)}
+.row.idle .rline{opacity:.45}
+.row.idle .dot{opacity:1}
+/* the "x": clears that app's saved settings, which drops the row. Idle rows
+   only, since a running app stays listed either way. Sits left of the chip so
+   the chips stay aligned down the list. Held at full strength like the dot. */
+.forget{
+  margin-left:auto;flex:none;width:18px;height:18px;padding:0;border:0;border-radius:5px;
+  background:transparent;color:#5C5C5C;cursor:pointer;font:13px/1 var(--sans);
+  display:grid;place-items:center;
+}
+.forget:hover{background:#343434;color:#EBEBEB}
+.row.idle .forget{opacity:1}
+.row.idle .chip{margin-left:0}
 .exe{font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip{
   margin-left:auto;flex:none;font-family:var(--sans);font-size:10px;font-weight:700;
@@ -175,7 +194,7 @@ a{color:var(--text)}
 .trim b{position:absolute;top:50%;width:12px;height:12px;border-radius:50%;background:#F5F5F8;transform:translate(-50%,-50%);box-shadow:0 1px 3px rgba(0,0,0,.5)}
 .pct{flex:none;font-size:11px;color:#AAA;width:2.6rem;text-align:right;font-variant-numeric:tabular-nums}
 
-/* the page's own annotation — deliberately outside the window */
+/* the page's own annotation, deliberately outside the window */
 .applied{margin:1rem 0 0;font-size:.75rem;line-height:1.55;color:var(--faint);max-width:25rem}
 .applied b{color:var(--dim);font-weight:600}
 .applied code{font-family:var(--mono);color:var(--dim)}
@@ -243,7 +262,7 @@ footer .two p:last-child{margin-bottom:0}
       <h1>One dial. Your <i>game</i> on one side, your <b>friends</b> on the other.</h1>
       <p class="lede">
         Drag toward Game and voice chat fades down. Drag toward Chat and the game does.
-        No virtual audio driver, no installer — a single 3&nbsp;MB program that sits in your tray.
+        No virtual audio driver, no installer. Just a single 3&nbsp;MB program that sits in your tray.
       </p>
       <div class="cta">
         <a class="btn" href="https://github.com/TiagoNeto93/bilano/releases/latest">Download for Windows</a>
@@ -293,7 +312,7 @@ footer .two p:last-child{margin-bottom:0}
       </div>
 
       <p class="applied">
-        <b>Not part of the app:</b> what Windows is applying right now —
+        <b>Not part of the app:</b> what Windows is applying right now is
         <code id="applied">discord.exe 100% · apexlegends.exe 17% · spotify.exe 0%</code>.
         Bilano doesn't print this anywhere, because you just hear it. A web page can't
         turn your game down, so it's spelled out here instead.
@@ -310,7 +329,7 @@ footer .two p:last-child{margin-bottom:0}
     </div>
     <div>
       <p>
-        Windows already gives every app its own volume — the sliders you'd find in the Volume
+        Windows already gives every app its own volume: the sliders you'd find in the Volume
         Mixer. Bilano just moves them for you. Tag Discord and anything else you talk on as
         <strong>Chat</strong>; everything else counts as <strong>Game</strong>. One dial then
         fades whichever side you're turning away from, and the list re-sorts itself so you can
@@ -318,7 +337,7 @@ footer .two p:last-child{margin-bottom:0}
       </p>
       <p>
         The fade is measured in decibels rather than percent, so the second half of the dial
-        doesn't fall off a cliff — moving it feels the same at either end. Each app also gets
+        doesn't fall off a cliff. Moving it feels the same at either end. Each app also gets
         its own volume slider and a mute button, and every one of them is put back to full when
         you quit.
       </p>
@@ -343,8 +362,8 @@ footer .two p:last-child{margin-bottom:0}
       </ol>
       <div class="warn">
         <p>
-          <strong>Windows will warn you the first time.</strong> Bilano isn't code-signed — a
-          certificate costs more per year than this project will ever make — so SmartScreen says
+          <strong>Windows will warn you the first time.</strong> Bilano isn't code-signed, since a
+          certificate costs more per year than this project will ever make, so SmartScreen says
           "Windows protected your PC". Choose <strong>More info &rarr; Run anyway</strong>. Some
           antivirus software flags unsigned programs too; if yours quarantines it, allow the folder.
         </p>
@@ -439,10 +458,14 @@ footer .two p:last-child{margin-bottom:0}
   }
 
   function rowHTML(a, i) {
-    return '<div class="row">' +
+    return '<div class="row' + (a.live ? '' : ' idle') + '"' +
+        (a.live ? '' : ' title="Not running. Settings saved."') + '>' +
       '<div class="rline">' +
         '<span class="dot' + (a.live ? '' : ' idle') + '"></span>' +
         '<span class="exe">' + a.exe + '</span>' +
+        (a.live ? '' :
+          '<button class="forget" data-forget="' + i + '" title="Forget ' + a.exe +
+          ': clears its saved volume, mute and group">&times;</button>') +
         '<button class="chip ' + (a.chat ? 'isChat' : 'isGame') + '" data-chip="' + i + '" ' +
           'title="Move to ' + (a.chat ? 'Game' : 'Chat') + '">' + (a.chat ? 'CHAT' : 'GAME') + '</button>' +
       '</div>' +
@@ -523,6 +546,9 @@ footer .two p:last-child{margin-bottom:0}
 
   // --- rows (delegated: the list is rebuilt on every render) ---
   list.addEventListener('click', function (e) {
+    var f = e.target.closest('[data-forget]');
+    // forget first, and stop: the splice shifts every later index.
+    if (f) { apps.splice(+f.dataset.forget, 1); render(); return; }
     var c = e.target.closest('[data-chip]'), m = e.target.closest('[data-mute]');
     if (c) { apps[+c.dataset.chip].chat = !apps[+c.dataset.chip].chat; render(); }
     if (m) { apps[+m.dataset.mute].muted = !apps[+m.dataset.mute].muted; render(); }
@@ -552,7 +578,7 @@ footer .two p:last-child{margin-bottom:0}
 </script>
 
 <!-- Cookieless page counting. Protocol-relative src, so this only fires over
-     http(s) — opening the file locally will not register a hit. -->
+     http(s). Opening the file locally will not register a hit. -->
 <script data-goatcounter="https://bilano.goatcounter.com/count"
         async src="//gc.zgo.at/count.js"></script>
 </body>

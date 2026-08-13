@@ -23,6 +23,28 @@ const GREEN: Color32 = Color32::from_rgb(52, 205, 130);
 const RED: Color32 = Color32::from_rgb(196, 66, 66);
 const STEP: f32 = 0.1;
 
+/// App-row card background. An *idle* row is an app that isn't running, listed
+/// only because its settings are remembered (`Config::known_apps`). It sits a
+/// shade darker and has all of its colors faded toward that background, so the
+/// whole card reads as greyed out instead of relying on the small status dot.
+const ROW_BG: Color32 = Color32::from_gray(28);
+const ROW_BG_IDLE: Color32 = Color32::from_gray(24);
+const IDLE_FADE: f32 = 0.55;
+
+/// Blend `c` toward the idle row background. `idle == false` returns it
+/// unchanged, so a call site can just wrap the color it would draw anyway.
+fn faded(c: Color32, idle: bool) -> Color32 {
+    if !idle {
+        return c;
+    }
+    let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * IDLE_FADE).round() as u8;
+    Color32::from_rgb(
+        mix(c.r(), ROW_BG_IDLE.r()),
+        mix(c.g(), ROW_BG_IDLE.g()),
+        mix(c.b(), ROW_BG_IDLE.b()),
+    )
+}
+
 fn main() -> eframe::Result<()> {
     let _instance = match single::acquire() {
         Some(i) => i,
@@ -148,6 +170,16 @@ impl App {
         self.apply();
     }
 
+    /// Clear an app's saved settings, dropping its row from the list (only
+    /// offered on idle rows, where nothing is playing to keep the row alive).
+    fn forget(&self, exe: &str) {
+        if let Ok(mut c) = self.cfg.lock() {
+            c.forget(exe);
+            c.save();
+        }
+        self.apply();
+    }
+
     fn set_mute(&self, exe: &str, on: bool) {
         if let Ok(mut c) = self.cfg.lock() {
             c.set_muted(exe, on);
@@ -193,7 +225,7 @@ impl App {
         ui.add_space(3.0);
         if rows.is_empty() {
             ui.label(
-                RichText::new("   — none —")
+                RichText::new("   (none)")
                     .size(11.0)
                     .italics()
                     .color(Color32::from_gray(95)),
@@ -203,14 +235,20 @@ impl App {
                 let trim = self.trim_of(exe);
                 let muted = self.is_muted(exe);
                 let act = app_row(ui, exe, *active, is_chat, trim, muted);
-                if let Some(c) = act.chat {
-                    self.set_chat(exe, c);
-                }
-                if let Some(t) = act.trim {
-                    self.set_trim(exe, t);
-                }
-                if let Some(m) = act.mute {
-                    self.set_mute(exe, m);
+                if act.forget {
+                    // Drops the row entirely, so don't also act on this frame's
+                    // other inputs, which would write the app straight back in.
+                    self.forget(exe);
+                } else {
+                    if let Some(c) = act.chat {
+                        self.set_chat(exe, c);
+                    }
+                    if let Some(t) = act.trim {
+                        self.set_trim(exe, t);
+                    }
+                    if let Some(m) = act.mute {
+                        self.set_mute(exe, m);
+                    }
                 }
                 ui.add_space(5.0);
             }
@@ -387,21 +425,36 @@ struct RowAction {
     chat: Option<bool>,
     trim: Option<f32>,
     mute: Option<bool>,
+    /// The row's "x" was clicked: forget this app's saved settings.
+    forget: bool,
 }
 
 /// Two-line app row: dot name [group-chip] / [M] volume-slider %.
+///
+/// `active == false` means no live audio session: the app isn't running and the
+/// row exists only because its settings are saved. Such a row is drawn greyed
+/// out (see `faded`); it stays fully interactive, so a trim can be pre-set or
+/// cleared before the app next starts.
 fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32, muted: bool) -> RowAction {
     let mut act = RowAction::default();
+    let idle = !active;
     egui::Frame::none()
-        .fill(Color32::from_gray(28))
+        .fill(if idle { ROW_BG_IDLE } else { ROW_BG })
         .rounding(7.0_f32)
         .inner_margin(egui::Margin::symmetric(9.0, 6.0))
         .show(ui, |ui| {
             // Line 1: status dot, name, clickable group chip (click to switch group).
             ui.horizontal(|ui| {
-                let dot_col = if active { GREEN } else { Color32::from_gray(80) };
+                let dot_col = if active { GREEN } else { Color32::from_gray(72) };
                 ui.label(RichText::new("●").size(9.0).color(dot_col));
-                ui.label(RichText::new(exe).size(13.0));
+                let name = ui.label(
+                    RichText::new(exe)
+                        .size(13.0)
+                        .color(faded(Color32::from_gray(225), idle)),
+                );
+                if idle {
+                    name.on_hover_text("Not running. Settings saved.");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (bg, fg, label, other) = if is_chat {
                         (BLUE, Color32::WHITE, "CHAT", "Game")
@@ -409,14 +462,31 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                         (Color32::from_gray(60), Color32::from_gray(200), "GAME", "Chat")
                     };
                     let chip = ui.add(
-                        egui::Button::new(RichText::new(label).size(10.0).strong().color(fg))
-                            .fill(bg)
-                            .min_size(vec2(46.0, 18.0)),
+                        egui::Button::new(
+                            RichText::new(label).size(10.0).strong().color(faded(fg, idle)),
+                        )
+                        .fill(faded(bg, idle))
+                        .min_size(vec2(46.0, 18.0)),
                     );
                     if chip.clicked() {
                         act.chat = Some(!is_chat);
                     }
                     chip.on_hover_text(format!("Move to {}", other));
+
+                    // Idle rows only: with nothing playing, clearing the saved
+                    // settings is what actually removes the row. A live app
+                    // would stay listed regardless, so the "x" would mislead.
+                    // It sits left of the chip so chips stay aligned everywhere.
+                    if idle {
+                        let x = forget_button(ui);
+                        if x.clicked() {
+                            act.forget = true;
+                        }
+                        x.on_hover_text(format!(
+                            "Forget {}: clears its saved volume, mute and group",
+                            exe
+                        ));
+                    }
                 });
             });
 
@@ -428,8 +498,8 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                     (Color32::from_gray(55), Color32::from_gray(175))
                 };
                 let mb = ui.add(
-                    egui::Button::new(RichText::new("M").size(11.0).strong().color(fg))
-                        .fill(fill)
+                    egui::Button::new(RichText::new("M").size(11.0).strong().color(faded(fg, idle)))
+                        .fill(faded(fill, idle))
                         .min_size(vec2(26.0, 18.0)),
                 );
                 if mb.clicked() {
@@ -440,7 +510,7 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                 ui.add_space(6.0);
                 let mut t = trim;
                 let width = (ui.available_width() - 42.0).max(60.0);
-                let sr = volume_slider(ui, &mut t, width, is_chat, muted);
+                let sr = volume_slider(ui, &mut t, width, is_chat, muted, idle);
                 if sr.changed() {
                     act.trim = Some(t);
                 }
@@ -448,15 +518,42 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                 ui.label(
                     RichText::new(format!("{}%", (t * 100.0).round() as i32))
                         .size(11.0)
-                        .color(Color32::from_gray(170)),
+                        .color(faded(Color32::from_gray(170), idle)),
                 );
             });
         });
     act
 }
 
-/// Compact draggable per-app volume slider, tinted by group (dimmed if muted).
-fn volume_slider(ui: &mut egui::Ui, value: &mut f32, width: f32, chat: bool, muted: bool) -> egui::Response {
+/// The small "x" on an idle row. Hand-painted (like the sliders) so it can stay
+/// quiet until hovered, and so the glyph is two strokes rather than a font
+/// character. Returns the response; the caller decides what clicking means.
+fn forget_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    let hot = resp.hovered();
+    if hot {
+        ui.painter().rect_filled(rect, 5.0_f32, Color32::from_gray(52));
+    }
+    let col = if hot { Color32::from_gray(235) } else { Color32::from_gray(92) };
+    let c = rect.center();
+    let (r, stroke) = (3.5_f32, Stroke::new(1.6_f32, col));
+    ui.painter()
+        .line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], stroke);
+    ui.painter()
+        .line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], stroke);
+    resp
+}
+
+/// Compact draggable per-app volume slider, tinted by group (dimmed if muted,
+/// and faded further on an idle row).
+fn volume_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    width: f32,
+    chat: bool,
+    muted: bool,
+    idle: bool,
+) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click_and_drag());
     if resp.dragged() || resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
@@ -471,16 +568,18 @@ fn volume_slider(ui: &mut egui::Ui, value: &mut f32, width: f32, chat: bool, mut
     let h = 6.0;
     let ty = rect.center().y;
     let track = Rect::from_min_max(pos2(rect.left(), ty - h / 2.0), pos2(rect.right(), ty + h / 2.0));
-    ui.painter().rect_filled(track, 3.0_f32, Color32::from_gray(50));
+    ui.painter()
+        .rect_filled(track, 3.0_f32, faded(Color32::from_gray(50), idle));
 
     let base = if chat { BLUE } else { GREEN };
     let col = if muted { Color32::from_gray(90) } else { base };
     let fill = Rect::from_min_max(track.min, pos2(track.left() + *value * track.width(), track.max.y));
-    ui.painter().rect_filled(fill, 3.0_f32, col);
+    ui.painter().rect_filled(fill, 3.0_f32, faded(col, idle));
 
     let kx = rect.left() + *value * rect.width();
     ui.painter().circle_filled(pos2(kx, ty + 1.0), 6.0, Color32::from_black_alpha(60));
-    ui.painter().circle_filled(pos2(kx, ty), 6.0, Color32::from_rgb(245, 245, 248));
+    ui.painter()
+        .circle_filled(pos2(kx, ty), 6.0, faded(Color32::from_rgb(245, 245, 248), idle));
     resp
 }
 

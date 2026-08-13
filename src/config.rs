@@ -52,7 +52,7 @@ impl Config {
     /// One-shot migration of a pre-2.0 ChatMix config into `%APPDATA%\bilano`.
     /// Without it the rename would silently reset every tag, trim and mute.
     ///
-    /// Returns whether a legacy config was actually migrated — the caller uses
+    /// Returns whether a legacy config was actually migrated. The caller uses
     /// that to also fix up the autostart entry, which still points at the old
     /// exe name. The legacy directory is removed so this only ever runs once.
     /// Call before `load()`.
@@ -124,7 +124,7 @@ impl Config {
         let key = exe.to_lowercase();
         let v = v.clamp(0.0, 1.0);
         if v >= 0.999 {
-            self.volume.remove(&key); // default (full) — don't persist
+            self.volume.remove(&key); // default (full), so don't persist
         } else {
             self.volume.insert(key, v);
         }
@@ -146,6 +146,16 @@ impl Config {
         if on {
             self.muted.push(e);
         }
+    }
+
+    /// Drop every saved setting for an app: group tag, trim and mute. An app
+    /// with nothing saved is no longer "known", so if it isn't running its row
+    /// disappears from the list. This is what the row's "x" button does.
+    pub fn forget(&mut self, exe: &str) {
+        let e = exe.to_lowercase();
+        self.chat.retain(|c| !c.eq_ignore_ascii_case(&e));
+        self.muted.retain(|m| !m.eq_ignore_ascii_case(&e));
+        self.volume.remove(&e);
     }
 
     /// Every exe that has any saved setting (for showing not-currently-running apps).
@@ -203,6 +213,30 @@ mod tests {
         assert!(c.is_muted("spotify.exe"));
         c.set_muted("spotify.exe", false);
         assert!(!c.is_muted("spotify.exe"));
+    }
+
+    #[test]
+    fn forget_clears_every_saved_setting_and_unknows_the_app() {
+        let mut c = Config::default();
+        c.set_chat("Vlc.exe", true);
+        c.set_volume("vlc.exe", 0.5);
+        c.set_muted("vlc.exe", true);
+        assert!(c.known_apps().contains("vlc.exe"));
+
+        c.forget("VLC.EXE"); // case-insensitive, like every other lookup
+        assert!(!c.is_chat("vlc.exe"));
+        assert!(!c.is_muted("vlc.exe"));
+        assert_eq!(c.volume_of("vlc.exe"), 1.0);
+        assert!(!c.known_apps().contains("vlc.exe"));
+        // other apps are untouched
+        assert!(c.is_chat("discord.exe"));
+    }
+
+    #[test]
+    fn forget_is_harmless_for_an_unknown_app() {
+        let mut c = Config::default();
+        c.forget("never-seen.exe");
+        assert!(c.is_chat("discord.exe"));
     }
 
     #[test]
