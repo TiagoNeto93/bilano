@@ -2,9 +2,28 @@
 
 Notable changes to Bilano, newest first. Each release on GitHub uses the section
 below it as its description, so write these for the person deciding whether to
-download — what changed for them, not which commits landed.
+download: what changed for them, not which commits landed.
 
 ## [Unreleased]
+
+## [2.1.0] - 2026-08-14
+
+### Added
+
+- **You can remove an app from the list.** Idle rows now carry an "x" that
+  forgets that app (its volume, its mute and its Chat/Game tag) and the row
+  disappears. Previously the only way to clear an app was to slide it back to
+  exactly 100%, which nobody would guess. It's offered only on apps that aren't
+  running, since a running app stays listed either way.
+
+### Changed
+
+- **Apps that aren't running are now greyed out in the list.** Bilano keeps
+  showing an app after you've set its volume or muted it, so you can find that
+  setting again. But the only thing marking those rows as "not running" was a
+  small dot, which read as a bug ("why is it listing something I closed?").
+  The whole row now fades, and hovering it explains: *Not running. Settings
+  saved.* The row still works, so you can set an app's level before it starts.
 
 ## [2.0.2] - 2026-07-22
 
@@ -14,7 +33,7 @@ download — what changed for them, not which commits landed.
   and the tray tooltip, and `bilano.exe` itself reports it to Explorer's Details
   tab and `(Get-Item bilano.exe).VersionInfo`. Previously the file claimed no
   version at all, which made "which version are you on?" annoyingly hard to
-  answer — including on the bug report form, which has to ask.
+  answer, including on the bug report form, which has to ask.
 
 ### Changed
 
@@ -23,7 +42,7 @@ download — what changed for them, not which commits landed.
 
 ## [2.0.1] - 2026-07-22
 
-The app itself is unchanged from 2.0.0 — this release exists so downloads can be
+The app itself is unchanged from 2.0.0. This release exists so downloads can be
 verified.
 
 ### Added
@@ -41,7 +60,7 @@ verified.
 
 ### Changed
 
-- **Renamed from ChatMix to Bilano** — from Latin *bilanx*, "two scale-pans", the
+- **Renamed from ChatMix to Bilano**, from Latin *bilanx*, "two scale-pans", the
   root of the word *balance*. Same app, new name, first public release.
 
 ### Upgrading from 1.x
@@ -54,7 +73,7 @@ Two things to do by hand:
 
 - **Quit the old version first.** The two use different single-instance locks, so
   a running 1.7 won't notice 2.0 starting and both will fight over app volumes.
-- **Delete the old `chatmix.exe`** once you're happy — nothing removes it for you.
+- **Delete the old `chatmix.exe`** once you're happy. Nothing removes it for you.
 
 ## [1.7.0] - 2026-07-18
 
