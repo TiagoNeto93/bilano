@@ -6,6 +6,21 @@ download: what changed for them, not which commits landed.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-08-14
+
+### Added
+
+- **The keyboard shortcuts are yours to choose.** Click any of the three in the
+  window, press the combo you want, done. `↺ Reset` puts all three back to
+  `Ctrl+Alt+←` / `Ctrl+Alt+→` / `Ctrl+Alt+↓`, so there's no way to paint
+  yourself into a corner. The defaults are unchanged, so if you liked them you
+  won't notice anything.
+
+  A few things it won't let you do, and says why: a combo without Ctrl, Alt or
+  Win would swallow that key everywhere, and the same combo can't drive two
+  actions. If Windows refuses the shortcut because another program already owns
+  it, Bilano tells you rather than failing quietly.
+
 ## [2.1.0] - 2026-08-14
 
 ### Added
