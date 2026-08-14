@@ -108,6 +108,7 @@ Shared state:
 | `src/tray.rs`  | Background thread: tray icon, dynamic tagging menu, hotkeys, quit/show/hide |
 | `src/single.rs`| Named-mutex single instance; 2nd launch surfaces the running window |
 | `src/config.rs`| `Config` (serde), `%APPDATA%\bilano\config.json`, v1.x config migration |
+| `src/hotkeys.rs`| Hotkey `Action`s, binding parse/format/validate, egui-key mapping, the UI↔tray `Bus` |
 | `src/icon.rs`  | Procedural anti-aliased app/tray icon (4× supersample), no bundled asset |
 | `build.rs`     | Embeds the Windows VERSIONINFO resource (`winresource`) from `CARGO_PKG_VERSION` |
 
@@ -118,6 +119,27 @@ and the UI header and tray tooltip read `env!("CARGO_PKG_VERSION")`. It survives
 else, and **never put it in the window title**, which must stay exactly `"Bilano"`.
 
 Hotkeys: `Ctrl+Alt+←` Chat · `Ctrl+Alt+→` Game · `Ctrl+Alt+↓` Center (step 0.1).
+**User-rebindable since v2.2** — click a binding in the window, press the combo.
+
+Rules that fall out of the tray thread owning the `GlobalHotKeyManager`:
+
+- **Registration only ever happens on the tray thread.** The window writes a
+  binding into the config; `tray::Keys::sync` notices on its next 30 ms tick and
+  registers it. Nothing else may call `register`/`unregister`.
+- **Capture must release every hotkey first** (`hotkeys::Bus::capturing`).
+  A registered combo is swallowed by the OS and never reaches our window, so
+  without this the current bindings are precisely the ones you could never
+  re-enter. The tray thread unregisters everything while the flag is set.
+- **A refused binding is left refused.** `sync` stores the *requested* signature,
+  so it does not retry every tick, and it does **not** rewrite the config to
+  something that works: this path also runs at startup, where another app may
+  have grabbed the combo first, and overwriting would throw away a deliberate
+  choice. The window shows it as set-but-inactive with the reason, via `Bus::error`.
+- Bindings are stored as `global_hotkey`'s own strings (`"control+alt+ArrowLeft"`),
+  which round-trip through `HotKey::into_string`/`from_str` and stay hand-editable.
+  Only non-default bindings are written, so old configs load unchanged.
+- The window cancels a capture when it loses focus, otherwise alt-tabbing away
+  mid-capture would leave every hotkey released.
 
 ## UI / fonts
 
@@ -237,6 +259,19 @@ and only answer.
   our clean-drop avoids that).
 - A healthy instance has ~15 threads + a `Bilano` window title; 1-thread no-window
   processes are AV-blocked corpses (clear on reboot).
+- **Driving the window from a script** (used to verify hotkey rebinding end to end):
+  `SetCursorPos` + `mouse_event` to click, `keybd_event` to type, and
+  `DwmGetWindowAttribute(hwnd, 9, ...)` + `CopyFromScreen` to capture. Two traps,
+  both of which produce a confidently wrong "it doesn't work":
+  - **Put the click and the key press in ONE script run.** The window cancels a
+    capture on focus loss, and focus moves between separate tool invocations, so
+    a two-step test always looks like the key press was ignored.
+  - **`SetForegroundWindow` is refused for a background process** while someone is
+    actually using the machine. The screenshot then shows whatever *is* on top
+    (a terminal, say) rather than the app, which looks like a rendering bug.
+  - Arrow keys need the extended-key flag (`0x0001`) in `keybd_event`.
+  - Testing "Center" against an already-centred mix proves nothing; move the mix
+    off centre first.
 - **Migration paths (v2.0 rename)** need a real machine to verify — they're gated on
   `%APPDATA%\chatmix\config.json` existing, and the legacy dir is deleted after a
   successful copy, so each test needs the old state recreated first.

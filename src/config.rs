@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::Action;
+
 const APP_DIR: &str = "bilano";
 /// Pre-2.0, when the app was called ChatMix. Only read once, by `migrate_legacy`.
 const LEGACY_APP_DIR: &str = "chatmix";
@@ -25,6 +27,21 @@ pub struct Config {
     pub mix: f32,
     /// Start with Windows.
     pub autostart: bool,
+    /// Global hotkeys, action -> binding string (see `hotkeys`). Only bindings
+    /// that differ from the default are stored, so a config written before
+    /// hotkeys were customisable still loads and keeps working.
+    #[serde(default)]
+    pub hotkeys: HashMap<String, String>,
+}
+
+/// The config key an action is stored under. Stable across renames of the
+/// `Action` variants, since it ends up in a user's `config.json`.
+fn hotkey_key(action: Action) -> &'static str {
+    match action {
+        Action::Chat => "chat",
+        Action::Game => "game",
+        Action::Center => "center",
+    }
 }
 
 impl Default for Config {
@@ -35,6 +52,7 @@ impl Default for Config {
             muted: Vec::new(),
             mix: 0.0,
             autostart: false,
+            hotkeys: HashMap::new(),
         }
     }
 }
@@ -158,6 +176,43 @@ impl Config {
         self.volume.remove(&e);
     }
 
+    // --- global hotkeys ---
+
+    /// The binding for an action, or its default when nothing is stored.
+    pub fn hotkey(&self, action: Action) -> String {
+        self.hotkeys
+            .get(hotkey_key(action))
+            .cloned()
+            .unwrap_or_else(|| action.default_binding().to_string())
+    }
+
+    /// Set a binding. Storing the default removes the entry instead, so a
+    /// config that has never been customised stays free of hotkey noise and
+    /// keeps following the defaults if they ever change.
+    pub fn set_hotkey(&mut self, action: Action, binding: &str) {
+        let key = hotkey_key(action);
+        if binding == action.default_binding() {
+            self.hotkeys.remove(key);
+        } else {
+            self.hotkeys.insert(key.to_string(), binding.to_string());
+        }
+    }
+
+    /// Put all three back to the factory bindings.
+    pub fn reset_hotkeys(&mut self) {
+        self.hotkeys.clear();
+    }
+
+    /// Whether any binding has been changed from its default (drives whether
+    /// the "Reset" affordance is worth showing).
+    pub fn hotkeys_customised(&self) -> bool {
+        Action::ALL.iter().any(|a| !self.is_default_hotkey(*a))
+    }
+
+    fn is_default_hotkey(&self, action: Action) -> bool {
+        self.hotkey(action) == action.default_binding()
+    }
+
     /// Every exe that has any saved setting (for showing not-currently-running apps).
     pub fn known_apps(&self) -> HashSet<String> {
         let mut s = self.chat_set();
@@ -237,6 +292,61 @@ mod tests {
         let mut c = Config::default();
         c.forget("never-seen.exe");
         assert!(c.is_chat("discord.exe"));
+    }
+
+    #[test]
+    fn hotkeys_default_when_nothing_is_stored() {
+        let c = Config::default();
+        for a in Action::ALL {
+            assert_eq!(c.hotkey(a), a.default_binding());
+        }
+        assert!(!c.hotkeys_customised());
+    }
+
+    #[test]
+    fn setting_a_hotkey_persists_it_and_setting_the_default_clears_it() {
+        let mut c = Config::default();
+        c.set_hotkey(Action::Chat, "control+shift+KeyQ");
+        assert_eq!(c.hotkey(Action::Chat), "control+shift+KeyQ");
+        assert!(c.hotkeys_customised());
+        // The other two are untouched.
+        assert_eq!(c.hotkey(Action::Game), Action::Game.default_binding());
+
+        c.set_hotkey(Action::Chat, Action::Chat.default_binding());
+        assert_eq!(c.hotkey(Action::Chat), Action::Chat.default_binding());
+        assert!(c.hotkeys.is_empty(), "the default is not persisted");
+        assert!(!c.hotkeys_customised());
+    }
+
+    #[test]
+    fn reset_hotkeys_restores_all_three() {
+        let mut c = Config::default();
+        c.set_hotkey(Action::Chat, "control+shift+KeyQ");
+        c.set_hotkey(Action::Center, "alt+F8");
+        c.reset_hotkeys();
+        for a in Action::ALL {
+            assert_eq!(c.hotkey(a), a.default_binding());
+        }
+        assert!(!c.hotkeys_customised());
+    }
+
+    #[test]
+    fn hotkeys_survive_a_json_round_trip() {
+        let mut c = Config::default();
+        c.set_hotkey(Action::Game, "alt+F8");
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.hotkey(Action::Game), "alt+F8");
+        assert_eq!(back.hotkey(Action::Chat), Action::Chat.default_binding());
+    }
+
+    #[test]
+    fn a_config_written_before_hotkeys_existed_still_loads() {
+        let json = r#"{"chat":["discord.exe"],"volume":{},"muted":[],"mix":0.1,"autostart":true}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        assert!(c.autostart);
+        for a in Action::ALL {
+            assert_eq!(c.hotkey(a), a.default_binding());
+        }
     }
 
     #[test]

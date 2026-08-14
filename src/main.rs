@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod hotkeys;
 mod icon;
 mod single;
 mod tray;
@@ -21,6 +22,8 @@ use config::Config;
 const BLUE: Color32 = Color32::from_rgb(74, 137, 255);
 const GREEN: Color32 = Color32::from_rgb(52, 205, 130);
 const RED: Color32 = Color32::from_rgb(196, 66, 66);
+/// For notes that aren't failures, e.g. a shortcut another app already holds.
+const AMBER: Color32 = Color32::from_rgb(214, 158, 78);
 const STEP: f32 = 0.1;
 
 /// App-row card background. An *idle* row is an app that isn't running, listed
@@ -63,9 +66,16 @@ fn main() -> eframe::Result<()> {
     let shared = Shared::new();
     let tx = audio::spawn(shared.clone(), cfg.clone());
     let quit_flag = Arc::new(AtomicBool::new(false));
+    let bus = hotkeys::Bus::new();
 
     tx.send(Cmd::Apply).ok(); // apply saved settings immediately
-    tray::spawn(tx.clone(), cfg.clone(), shared.clone(), quit_flag.clone());
+    tray::spawn(
+        tx.clone(),
+        cfg.clone(),
+        shared.clone(),
+        quit_flag.clone(),
+        bus.clone(),
+    );
 
     // Launched by the autostart entry (`bilano.exe --tray`) -> start hidden in
     // the tray instead of popping the window on every login.
@@ -87,7 +97,17 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Bilano",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, tx, shared, cfg, quit_flag, start_hidden)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                tx,
+                shared,
+                cfg,
+                quit_flag,
+                bus,
+                start_hidden,
+            )))
+        }),
     )
 }
 
@@ -96,9 +116,14 @@ struct App {
     shared: Arc<Shared>,
     cfg: Arc<Mutex<Config>>,
     quit_flag: Arc<AtomicBool>,
+    bus: Arc<hotkeys::Bus>,
     icon_tex: egui::TextureHandle,
     new_app: String,
     hide_ticks: u8,
+    /// The action whose new combo we're waiting for, if any.
+    capturing: Option<hotkeys::Action>,
+    /// Why the last rebind attempt didn't take, shown under the hotkey row.
+    hotkey_note: Option<String>,
 }
 
 impl App {
@@ -108,6 +133,7 @@ impl App {
         shared: Arc<Shared>,
         cfg: Arc<Mutex<Config>>,
         quit_flag: Arc<AtomicBool>,
+        bus: Arc<hotkeys::Bus>,
         start_hidden: bool,
     ) -> Self {
         load_fonts(&cc.egui_ctx);
@@ -122,11 +148,14 @@ impl App {
             shared,
             cfg,
             quit_flag,
+            bus,
             icon_tex,
             new_app: String::new(),
             // eframe shows the window after the first painted frame, so we hide
             // over the next few frames (spinning fast) to send it to the tray.
             hide_ticks: if start_hidden { 3 } else { 0 },
+            capturing: None,
+            hotkey_note: None,
         }
     }
 
@@ -214,6 +243,178 @@ impl App {
             }
         }
         map.into_iter().collect()
+    }
+
+    // --- global hotkeys ---
+
+    /// Start waiting for a combo. The tray thread releases every registered
+    /// hotkey while this is set, which is what lets the user press the combo
+    /// they are replacing (otherwise the OS would swallow it before we saw it).
+    fn start_capture(&mut self, action: hotkeys::Action) {
+        self.capturing = Some(action);
+        self.hotkey_note = None;
+        self.bus.clear_error();
+        self.bus.capturing.store(true, Ordering::SeqCst);
+    }
+
+    fn stop_capture(&mut self) {
+        self.capturing = None;
+        self.bus.capturing.store(false, Ordering::SeqCst);
+    }
+
+    /// Watch for the key press that ends a capture.
+    fn read_capture(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.capturing else { return };
+
+        // Losing focus mid-capture would otherwise leave every hotkey released.
+        if !ctx.input(|i| i.focused) {
+            self.stop_capture();
+            return;
+        }
+
+        let mut pressed = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    // Bare Esc backs out; Ctrl+Esc and friends are bindable.
+                    if *key == egui::Key::Escape && modifiers.is_none() {
+                        pressed = Some(None);
+                        return;
+                    }
+                    // Modifier keys don't arrive as `Key` events, so holding
+                    // Ctrl on its own can't end the capture.
+                    if let Some(binding) = hotkeys::from_key_press(*key, *modifiers) {
+                        pressed = Some(Some(binding));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let Some(outcome) = pressed else { return };
+        self.stop_capture();
+        let Some(binding) = outcome else { return }; // cancelled
+
+        let current: Vec<(hotkeys::Action, String)> = match self.cfg.lock() {
+            Ok(c) => hotkeys::Action::ALL.iter().map(|a| (*a, c.hotkey(*a))).collect(),
+            Err(_) => return,
+        };
+        let lookup = |a: hotkeys::Action| {
+            current
+                .iter()
+                .find(|(x, _)| *x == a)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default()
+        };
+
+        match hotkeys::check(&binding, action, lookup) {
+            Err(reason) => self.hotkey_note = Some(reason.message()),
+            Ok(()) => {
+                if let Ok(mut c) = self.cfg.lock() {
+                    c.set_hotkey(action, &binding);
+                    c.save();
+                }
+                // Whether Windows grants it is the tray thread's answer; it
+                // reports back through the bus and we show it next frame.
+                self.hotkey_note = None;
+            }
+        }
+    }
+
+    /// The hotkey line: the three bindings, each clickable to rebind in place.
+    fn hotkey_row(&mut self, ui: &mut egui::Ui) {
+        // Registration only happens on the tray thread, so a refused combo
+        // reaches us here rather than at the moment of the key press.
+        if let Some(err) = self.bus.take_error() {
+            self.hotkey_note = Some(err);
+        }
+        self.read_capture(ui.ctx());
+
+        let (labels, customised) = match self.cfg.lock() {
+            Ok(c) => (
+                hotkeys::Action::ALL
+                    .iter()
+                    .map(|a| hotkeys::pretty(&c.hotkey(*a)))
+                    .collect::<Vec<_>>(),
+                c.hotkeys_customised(),
+            ),
+            Err(_) => return,
+        };
+
+        ui.vertical_centered(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (i, action) in hotkeys::Action::ALL.iter().enumerate() {
+                    let live = self.capturing == Some(*action);
+                    let text = if live {
+                        "press keys…".to_string()
+                    } else {
+                        labels[i].clone()
+                    };
+                    let (fill, fg) = if live {
+                        (BLUE, Color32::WHITE)
+                    } else {
+                        (Color32::from_gray(38), Color32::from_gray(185))
+                    };
+                    let chip = ui.add(
+                        egui::Button::new(RichText::new(text).size(10.0).color(fg))
+                            .fill(fill)
+                            .min_size(vec2(0.0, 18.0)),
+                    );
+                    if chip.clicked() {
+                        if live {
+                            self.stop_capture();
+                        } else {
+                            self.start_capture(*action);
+                        }
+                    }
+                    chip.on_hover_text(format!("Click to change the {} shortcut", action.label()));
+                    ui.label(
+                        RichText::new(action.label())
+                            .size(10.0)
+                            .color(Color32::from_gray(120)),
+                    );
+                }
+
+                if customised {
+                    ui.add_space(4.0);
+                    // Default button styling on purpose: a real fill plus egui's
+                    // hover response, the same language as the footer buttons.
+                    // A transparent one read as a label rather than a control.
+                    let reset = ui.add(
+                        egui::Button::new(
+                            RichText::new("↺ Reset").size(10.0).color(Color32::from_gray(200)),
+                        )
+                        .min_size(vec2(0.0, 18.0)),
+                    );
+                    if reset.clicked() {
+                        self.stop_capture();
+                        if let Ok(mut c) = self.cfg.lock() {
+                            c.reset_hotkeys();
+                            c.save();
+                        }
+                        self.hotkey_note = None;
+                    }
+                    reset.on_hover_text("Put all three shortcuts back to their defaults");
+                }
+            });
+
+            if self.capturing.is_some() {
+                ui.label(
+                    RichText::new("Esc cancels")
+                        .size(10.0)
+                        .color(Color32::from_gray(110)),
+                );
+            } else if let Some(note) = &self.hotkey_note {
+                ui.label(RichText::new(note).size(10.0).color(AMBER));
+            }
+        });
     }
 
     /// Render one group section: a header + its app rows (or an empty hint).
@@ -393,13 +594,7 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Ctrl+Alt+←  Chat   ·   Ctrl+Alt+→  Game   ·   Ctrl+Alt+↓  Center")
-                            .size(10.0)
-                            .color(Color32::from_gray(120)),
-                    );
-                });
+                self.hotkey_row(ui);
 
                 ui.add_space(10.0);
                 ui.label(

@@ -51,6 +51,9 @@ See the [changelog](CHANGELOG.md) for what changed between versions.
   - `Ctrl+Alt+←` nudges toward Chat
   - `Ctrl+Alt+→` nudges toward Game
   - `Ctrl+Alt+↓` re-centers
+
+  Click any of the three in the window to set your own combo, then press it.
+  **Reset** puts all three back to the defaults above.
 - Closing the window hides it to the tray; quit from the tray menu.
 - **Start with Windows** and your settings are remembered between runs.
 

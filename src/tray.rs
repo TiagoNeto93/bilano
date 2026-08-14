@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::audio::{Cmd, Shared};
 use crate::config::Config;
+use crate::hotkeys::{self, Action};
 use crate::icon;
 
 const STEP: f32 = 0.1;
@@ -60,11 +61,90 @@ struct MenuState {
     sig: String,
 }
 
+/// The hotkeys this thread currently holds registered with Windows.
+///
+/// Registration lives here rather than in the window because this thread owns
+/// the manager and the message loop that receives `WM_HOTKEY`. The window only
+/// writes bindings to the config; `sync` notices and acts on them.
+#[derive(Default)]
+struct Keys {
+    /// What is registered right now: action, its binding, and the live hotkey.
+    live: Vec<(Action, String, HotKey)>,
+    /// The set of bindings we last acted on, so the common case (nothing
+    /// changed) costs one string compare per tick instead of re-registering.
+    /// This records what was *asked for*, not what succeeded, so a combo the OS
+    /// refuses is not retried every 30 ms for the life of the process.
+    sig: Option<String>,
+}
+
+impl Keys {
+    fn action_for(&self, id: u32) -> Option<Action> {
+        self.live
+            .iter()
+            .find(|(_, _, hk)| hk.id() == id)
+            .map(|(a, _, _)| *a)
+    }
+
+    /// Bring registration in line with the config (or release everything while
+    /// the window is capturing a new combo). Cheap and safe to call every tick.
+    fn sync(&mut self, mgr: &GlobalHotKeyManager, cfg: &Arc<Mutex<Config>>, bus: &Arc<hotkeys::Bus>) {
+        let capturing = bus.capturing.load(Ordering::SeqCst);
+        let want: Vec<(Action, String)> = if capturing {
+            Vec::new()
+        } else {
+            let c = match cfg.lock() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            Action::ALL.iter().map(|a| (*a, c.hotkey(*a))).collect()
+        };
+
+        let sig = want
+            .iter()
+            .map(|(_, b)| b.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        if self.sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+
+        for (_, _, hk) in self.live.drain(..) {
+            let _ = mgr.unregister(hk);
+        }
+
+        for (action, binding) in want {
+            let parsed = hotkeys::parse_or_default(&binding, action);
+            if mgr.register(parsed).is_ok() {
+                self.live.push((action, binding, parsed));
+                continue;
+            }
+
+            // Windows refused it, which in practice means another application
+            // already holds the combo. Say so and leave that action without a
+            // shortcut until the user picks a different one.
+            //
+            // Deliberately *not* rewriting the config back to a working value:
+            // this also runs at startup, where some other app may have grabbed
+            // the combo first, and silently overwriting the binding would throw
+            // away a choice the user made on purpose. Better to show it as set
+            // but not working, with the reason.
+            bus.set_error(format!(
+                "{} is taken by another app, so the {} shortcut isn't active. Pick another.",
+                hotkeys::pretty(&binding),
+                action.label()
+            ));
+        }
+
+        self.sig = Some(sig);
+    }
+}
+
 pub fn spawn(
     tx: Sender<Cmd>,
     cfg: Arc<Mutex<Config>>,
     shared: Arc<Shared>,
     quit_flag: Arc<AtomicBool>,
+    bus: Arc<hotkeys::Bus>,
 ) {
     thread::spawn(move || unsafe {
         let mut tray = Some(
@@ -80,12 +160,8 @@ pub fn spawn(
 
         // Hotkeys are created here so this thread's message loop delivers WM_HOTKEY.
         let hk = GlobalHotKeyManager::new().expect("hotkey manager");
-        let k_chat = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::ArrowLeft);
-        let k_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::ArrowRight);
-        let k_center = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::ArrowDown);
-        hk.register(k_chat).ok();
-        hk.register(k_game).ok();
-        hk.register(k_center).ok();
+        let mut keys = Keys::default();
+        keys.sync(&hk, &cfg, &bus);
 
         let mut ms = rebuild(tray.as_ref().unwrap(), &shared, &cfg);
         let mut msg = MSG::default();
@@ -126,14 +202,17 @@ pub fn spawn(
                 if ev.state != HotKeyState::Pressed {
                     continue;
                 }
-                if ev.id == k_chat.id() {
-                    adjust_mix(&cfg, &tx, Some(-STEP));
-                } else if ev.id == k_game.id() {
-                    adjust_mix(&cfg, &tx, Some(STEP));
-                } else if ev.id == k_center.id() {
-                    adjust_mix(&cfg, &tx, None);
+                match keys.action_for(ev.id) {
+                    Some(Action::Chat) => adjust_mix(&cfg, &tx, Some(-STEP)),
+                    Some(Action::Game) => adjust_mix(&cfg, &tx, Some(STEP)),
+                    Some(Action::Center) => adjust_mix(&cfg, &tx, None),
+                    None => {}
                 }
             }
+
+            // Pick up rebinds from the window, and release every hotkey while
+            // it is capturing so the combo the user presses reaches it.
+            keys.sync(&hk, &cfg, &bus);
 
             if want_quit {
                 tx.send(Cmd::Quit).ok(); // engine restores every app to full
