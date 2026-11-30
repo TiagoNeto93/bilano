@@ -2,15 +2,40 @@
 //! the mix, and autostart. Stored as JSON at %APPDATA%\bilano\config.json.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hotkeys::Action;
+use crate::hotkeys::{self, Action};
 
 const APP_DIR: &str = "bilano";
 /// Pre-2.0, when the app was called ChatMix. Only read once, by `migrate_legacy`.
 const LEGACY_APP_DIR: &str = "chatmix";
+pub const KNOB_STEP_PERCENT_RANGE: RangeInclusive<u8> = 1..=100;
+
+fn default_knob_step_percent() -> u8 {
+    2
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeKeyMode {
+    WindowsOnly,
+    WindowsFirst,
+    BilanoFirst,
+}
+
+impl VolumeKeyMode {
+    pub const ALL: [Self; 3] = [Self::WindowsOnly, Self::WindowsFirst, Self::BilanoFirst];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowsOnly => "Windows only",
+            Self::WindowsFirst => "Windows first",
+            Self::BilanoFirst => "Bilano first",
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
@@ -32,6 +57,26 @@ pub struct Config {
     /// hotkeys were customisable still loads and keeps working.
     #[serde(default)]
     pub hotkeys: HashMap<String, String>,
+    /// Listen for the configured remapped knob inputs.
+    #[serde(default)]
+    pub keyboard_knob: bool,
+    #[serde(default = "hotkeys::default_knob_bindings")]
+    pub knob_bindings: [String; 3],
+    /// Use the standard Windows volume keys for the balance dial.
+    #[serde(default)]
+    pub volume_knob: bool,
+    /// Use Windows first. Hold Ctrl to switch to Bilano instead.
+    #[serde(default)]
+    pub volume_knob_requires_ctrl: bool,
+    /// Pressing the knob toggles mute when enabled, or centers the mix otherwise.
+    #[serde(default)]
+    pub knob_press_mutes: bool,
+    /// Percentage points to move the mix per knob notch.
+    #[serde(default = "default_knob_step_percent")]
+    pub knob_step_percent: u8,
+    /// Temporary mute of the mix. Each new launch starts unmuted.
+    #[serde(skip)]
+    pub mix_muted: bool,
 }
 
 /// The config key an action is stored under. Stable across renames of the
@@ -53,6 +98,13 @@ impl Default for Config {
             mix: 0.0,
             autostart: false,
             hotkeys: HashMap::new(),
+            keyboard_knob: false,
+            knob_bindings: hotkeys::default_knob_bindings(),
+            volume_knob: false,
+            volume_knob_requires_ctrl: false,
+            knob_press_mutes: false,
+            knob_step_percent: default_knob_step_percent(),
+            mix_muted: false,
         }
     }
 }
@@ -63,6 +115,36 @@ fn appdata_dir(name: &str) -> Option<PathBuf> {
 }
 
 impl Config {
+    pub fn volume_key_mode(&self) -> VolumeKeyMode {
+        if !self.volume_knob {
+            VolumeKeyMode::WindowsOnly
+        } else if self.volume_knob_requires_ctrl {
+            VolumeKeyMode::WindowsFirst
+        } else {
+            VolumeKeyMode::BilanoFirst
+        }
+    }
+
+    pub fn set_volume_key_mode(&mut self, mode: VolumeKeyMode) {
+        self.volume_knob = mode != VolumeKeyMode::WindowsOnly;
+        self.volume_knob_requires_ctrl = mode == VolumeKeyMode::WindowsFirst;
+    }
+
+    pub fn knob_step_percent(&self) -> u8 {
+        self.knob_step_percent.clamp(
+            *KNOB_STEP_PERCENT_RANGE.start(),
+            *KNOB_STEP_PERCENT_RANGE.end(),
+        )
+    }
+
+    pub fn press_knob(&mut self) {
+        if self.knob_press_mutes {
+            self.mix_muted = !self.mix_muted;
+        } else {
+            self.mix = 0.0;
+        }
+    }
+
     pub fn path() -> Option<PathBuf> {
         Some(appdata_dir(APP_DIR)?.join("config.json"))
     }
@@ -72,7 +154,7 @@ impl Config {
     ///
     /// Returns whether a legacy config was actually migrated. The caller uses
     /// that to also fix up the autostart entry, which still points at the old
-    /// exe name. The legacy directory is removed so this only ever runs once.
+    /// exe name. An existing new config prevents another migration.
     /// Call before `load()`.
     pub fn migrate_legacy() -> bool {
         let (Some(new), Some(legacy_dir)) = (Self::path(), appdata_dir(LEGACY_APP_DIR)) else {
@@ -86,7 +168,8 @@ impl Config {
         if std::fs::create_dir_all(dir).is_err() || std::fs::copy(&legacy, &new).is_err() {
             return false; // leave the old config alone so a later run can retry
         }
-        let _ = std::fs::remove_dir_all(&legacy_dir);
+        let _ = std::fs::remove_file(legacy);
+        let _ = std::fs::remove_dir(&legacy_dir); // Leave any other files alone.
         true
     }
 
@@ -186,6 +269,28 @@ impl Config {
             .unwrap_or_else(|| action.default_binding().to_string())
     }
 
+    pub fn validate_knob_bindings(&self, bindings: &[String; 3]) -> Result<[String; 3], String> {
+        let mut normalized = [const { String::new() }; 3];
+        let mut ids = [0; 3];
+        for (index, binding) in bindings.iter().enumerate() {
+            let label = hotkeys::KNOB_BINDING_LABELS[index];
+            let key = hotkeys::parse_knob_binding(binding).ok_or_else(|| {
+                format!("{label}: enter a function key or a shortcut such as Ctrl+F16.")
+            })?;
+            if ids[..index].contains(&key.id()) {
+                return Err(format!("{label}: choose a different binding for each knob action."));
+            }
+            for action in Action::ALL {
+                if hotkeys::parse_or_default(&self.hotkey(action), action).id() == key.id() {
+                    return Err(format!("{label}: already used by {}.", action.label()));
+                }
+            }
+            ids[index] = key.id();
+            normalized[index] = key.into_string();
+        }
+        Ok(normalized)
+    }
+
     /// Set a binding. Storing the default removes the entry instead, so a
     /// config that has never been customised stays free of hotkey noise and
     /// keeps following the defaults if they ever change.
@@ -198,7 +303,7 @@ impl Config {
         }
     }
 
-    /// Put all three back to the factory bindings.
+    /// Restore the factory bindings.
     pub fn reset_hotkeys(&mut self) {
         self.hotkeys.clear();
     }
@@ -319,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_hotkeys_restores_all_three() {
+    fn reset_hotkeys_restores_the_defaults() {
         let mut c = Config::default();
         c.set_hotkey(Action::Chat, "control+shift+KeyQ");
         c.set_hotkey(Action::Center, "alt+F8");
@@ -334,9 +439,23 @@ mod tests {
     fn hotkeys_survive_a_json_round_trip() {
         let mut c = Config::default();
         c.set_hotkey(Action::Game, "alt+F8");
+        c.keyboard_knob = true;
+        c.volume_knob = true;
+        c.volume_knob_requires_ctrl = true;
+        c.knob_bindings[0] = "F16".to_owned();
+        c.knob_press_mutes = true;
+        c.knob_step_percent = 5;
+        c.mix_muted = true;
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.hotkey(Action::Game), "alt+F8");
         assert_eq!(back.hotkey(Action::Chat), Action::Chat.default_binding());
+        assert!(back.keyboard_knob);
+        assert!(back.volume_knob);
+        assert_eq!(back.volume_key_mode(), VolumeKeyMode::WindowsFirst);
+        assert_eq!(back.knob_bindings[0], "F16");
+        assert!(back.knob_press_mutes);
+        assert_eq!(back.knob_step_percent(), 5);
+        assert!(!back.mix_muted);
     }
 
     #[test]
@@ -344,9 +463,65 @@ mod tests {
         let json = r#"{"chat":["discord.exe"],"volume":{},"muted":[],"mix":0.1,"autostart":true}"#;
         let c: Config = serde_json::from_str(json).unwrap();
         assert!(c.autostart);
+        assert!(!c.keyboard_knob);
+        assert!(!c.volume_knob);
+        assert_eq!(c.volume_key_mode(), VolumeKeyMode::WindowsOnly);
+        assert_eq!(c.knob_bindings, hotkeys::default_knob_bindings());
+        assert!(!c.knob_press_mutes);
+        assert_eq!(c.knob_step_percent(), 2);
         for a in Action::ALL {
             assert_eq!(c.hotkey(a), a.default_binding());
         }
+    }
+
+    #[test]
+    fn knob_press_centers_by_default_and_can_toggle_mute_at_the_current_mix() {
+        let mut c = Config { mix: 0.5, ..Config::default() };
+        c.press_knob();
+        assert_eq!(c.mix, 0.0);
+        assert!(!c.mix_muted);
+
+        c.mix = 0.5;
+        c.knob_press_mutes = true;
+        assert!(!c.mix_muted);
+        c.press_knob();
+        assert!(c.mix_muted);
+        assert_eq!(c.mix, 0.5);
+        c.press_knob();
+        assert!(!c.mix_muted);
+        assert_eq!(c.mix, 0.5);
+    }
+
+    #[test]
+    fn existing_enabled_volume_keys_still_capture_without_ctrl() {
+        let json = r#"{"chat":[],"mix":0.0,"autostart":false,"volume_knob":true}"#;
+        let mut c: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(c.volume_key_mode(), VolumeKeyMode::BilanoFirst);
+        c.set_volume_key_mode(VolumeKeyMode::WindowsFirst);
+        assert_eq!(c.volume_key_mode(), VolumeKeyMode::WindowsFirst);
+        c.set_volume_key_mode(VolumeKeyMode::WindowsOnly);
+        assert_eq!(c.volume_key_mode(), VolumeKeyMode::WindowsOnly);
+    }
+
+    #[test]
+    fn old_pause_binding_does_not_count_as_a_custom_shortcut() {
+        let json = r#"{"chat":[],"mix":0.0,"autostart":false,"hotkeys":{"toggle_knobs":"control+alt+F10"}}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        assert!(!c.hotkeys_customised());
+    }
+
+    #[test]
+    fn knob_bindings_accept_via_function_keys_and_reject_conflicts() {
+        let c = Config::default();
+        let mut bindings = ["KC_F16", "Ctrl+F17", "F18"].map(str::to_owned);
+        let normalized = c.validate_knob_bindings(&bindings).unwrap();
+        assert_eq!(normalized, ["F16", "control+F17", "F18"]);
+        bindings[2] = "F16".into();
+        assert!(c.validate_knob_bindings(&bindings).is_err());
+        bindings[2] = c.hotkey(Action::Center);
+        assert!(c.validate_knob_bindings(&bindings).is_err());
+        bindings[2] = "A".into();
+        assert!(c.validate_knob_bindings(&bindings).is_err());
     }
 
     #[test]

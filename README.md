@@ -52,8 +52,25 @@ See the [changelog](CHANGELOG.md) for what changed between versions.
   - `Ctrl+Alt+→` nudges toward Game
   - `Ctrl+Alt+↓` re-centers
 
-  Click any of the three in the window to set your own combo, then press it.
-  **Reset** puts all three back to the defaults above.
+  Click a shortcut in the window and press the new combo to rebind it.
+  **Reset** restores the default shortcuts.
+- **Volume keys:** **Windows first** controls system volume until you hold Ctrl
+  to adjust the Bilano mix. **Bilano first** adjusts the mix until you hold Ctrl
+  to control system volume. **Windows only** leaves the volume keys with Windows
+  even while Ctrl is held. When routed to Bilano, volume down moves toward Chat,
+  volume up moves toward Game, and the Mute key acts as a knob press. This works
+  while Bilano is in the tray.
+- **Advanced knob:** Enable **Remapped knob** for a device or Fn layer that sends
+  dedicated keys. The defaults are `F13` (Chat), `F14` (Game), and `F15` (press).
+  In VIA's **Any** field, use `KC_F13`, `KC_F14`, and `KC_F15`. To use a different
+  function key or combination such as `Ctrl+F16`, change the binding in Bilano,
+  click **Apply**, and configure the keyboard to send it. Both modes can be active.
+- **Knob step** defaults to 2% per notch. Click the value to enter a whole
+  percentage from 1% to 100%. Both knob modes use the saved setting. The Chat
+  and Game shortcuts move the mix by 10%.
+- **Knob press mutes:** Pressing the knob centers the mix by default. Enable this
+  setting to make a press mute or unmute both groups while keeping their balance.
+  **Unmute mix** is available in the window while the mix is muted.
 - Closing the window hides it to the tray; quit from the tray menu.
 - **Start with Windows** and your settings are remembered between runs.
 
@@ -82,7 +99,7 @@ cargo build --release
 ```
 
 The release profile links the CRT statically (`.cargo/config.toml`), so the exe has
-no external runtime dependency. See [`CLAUDE.md`](CLAUDE.md) for the full architecture
+no external runtime dependency. See [`AGENTS.md`](AGENTS.md) for the full architecture
 notes and build gotchas.
 
 ## Roadmap
@@ -90,7 +107,8 @@ notes and build gotchas.
 - [x] Per-app volume + mute (v1.6)
 - [x] Chat/Game sections with live re-grouping; resizable window; compact footer; start-in-tray autostart (v1.7)
 - [x] Renamed to Bilano; first public release (v2.0)
-- [ ] MIDI / hardware-knob binding for a physical dial
+- [x] Keyboard knobs that send Windows volume keys or remapped keys
+- [ ] Native MIDI input for a physical dial
 
 ## License
 

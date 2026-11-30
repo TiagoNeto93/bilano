@@ -14,16 +14,18 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Ensure Rust stable + clippy
         run: rustup toolchain install stable --profile minimal --no-self-update --component clippy
 
       - name: Build
-        run: cargo build --locked
+        run: cargo +stable build --locked
 
       - name: Test
-        run: cargo test --locked
+        run: cargo +stable test --locked
 
       - name: Clippy (advisory)
-        run: cargo clippy --all-targets
+        run: cargo +stable clippy --locked --all-targets

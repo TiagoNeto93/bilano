@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use global_hotkey::hotkey::{HotKey, Modifiers};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
 /// Shared between the window and the tray thread, which owns the hotkey
 /// manager and is the only place registration may happen (see `tray.rs`).
@@ -24,7 +24,7 @@ pub struct Bus {
     /// Set by the window while it waits for the user to press a combo. The
     /// tray thread releases every hotkey for as long as it's true, otherwise a
     /// registered combo is swallowed by the OS and never reaches our window,
-    /// making the current bindings the three you could never re-enter.
+    /// making the current bindings impossible to re-enter.
     pub capturing: AtomicBool,
     /// The last registration failure, for the window to show. Windows refuses
     /// a combo another application already holds, and that's only knowable at
@@ -54,7 +54,7 @@ impl Bus {
     }
 }
 
-/// The three things a hotkey can do. Ordered as they read in the window.
+/// The configurable shortcuts, ordered as they read in the window.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Action {
     Chat,
@@ -82,6 +82,39 @@ impl Action {
             Action::Center => "control+alt+ArrowDown",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MixAction {
+    Shortcut(Action),
+    KnobLeft,
+    KnobRight,
+    KnobPress,
+}
+
+/// Additional bindings for keyboards that can remap their knob.
+pub const KNOB_BINDINGS: [(MixAction, &str); 3] = [
+    (MixAction::KnobLeft, "F13"),
+    (MixAction::KnobRight, "F14"),
+    (MixAction::KnobPress, "F15"),
+];
+pub const KNOB_BINDING_LABELS: [&str; 3] = ["Toward Chat", "Toward Game", "Press"];
+
+pub fn default_knob_bindings() -> [String; 3] {
+    KNOB_BINDINGS.map(|(_, key)| key.to_owned())
+}
+
+pub fn parse_knob_binding(binding: &str) -> Option<HotKey> {
+    let binding = binding.trim().to_ascii_uppercase();
+    let key = parse(binding.strip_prefix("KC_").unwrap_or(&binding))?;
+    if matches!(key.key, Code::F12 | Code::AudioVolumeDown | Code::AudioVolumeUp | Code::AudioVolumeMute) {
+        return None;
+    }
+    let function_key = key.key.to_string().strip_prefix('F')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number));
+    let modifier = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER;
+    (function_key || key.mods.intersects(modifier)).then_some(key)
 }
 
 /// Parse a stored binding. `None` means the string is unusable (hand-edited to
@@ -179,7 +212,7 @@ impl Rejected {
 }
 
 /// Check a proposed binding against the rules that don't need the OS: it must
-/// carry a real modifier, and it can't collide with the other two actions.
+/// carry a real modifier, and it can't collide with another shortcut.
 /// Whether Windows will actually grant it is a separate question, answered by
 /// `tray.rs` when it registers.
 pub fn check(
@@ -317,15 +350,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_parse_and_are_all_different() {
+    fn default_and_knob_bindings_parse_and_are_all_different() {
         let mut ids = Vec::new();
-        for a in Action::ALL {
-            let hk = parse(a.default_binding()).expect("default must parse");
+        let defaults = Action::ALL.map(Action::default_binding);
+        for binding in defaults.into_iter().chain(KNOB_BINDINGS.map(|(_, key)| key)) {
+            let hk = parse(binding).expect("built-in binding must parse");
             ids.push(hk.id());
         }
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 3, "the three defaults must be distinct");
+        assert_eq!(ids.len(), 6);
     }
 
     #[test]

@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_names;
 mod audio;
 mod config;
 mod hotkeys;
 mod icon;
 mod single;
 mod tray;
+mod volume_keys;
 
 use std::collections::BTreeMap;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -15,9 +18,12 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use egui::epaint::{Mesh, Vertex};
 use egui::{pos2, vec2, Color32, Rect, RichText, Sense, Shape, Stroke};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
 
 use audio::{Cmd, Shared};
-use config::Config;
+use config::{Config, VolumeKeyMode, KNOB_STEP_PERCENT_RANGE};
 
 const BLUE: Color32 = Color32::from_rgb(74, 137, 255);
 const GREEN: Color32 = Color32::from_rgb(52, 205, 130);
@@ -58,15 +64,17 @@ fn main() -> eframe::Result<()> {
     // its autostart entry still names the old exe, so repair that too.
     let migrated = Config::migrate_legacy();
     let loaded = Config::load();
+    let bus = hotkeys::Bus::new();
     if migrated {
-        migrate_autostart_reg(loaded.autostart);
+        if let Err(err) = migrate_autostart_reg(loaded.autostart) {
+            bus.set_error(format!("Couldn't migrate Start with Windows: {err}"));
+        }
     }
 
     let cfg = Arc::new(Mutex::new(loaded));
     let shared = Shared::new();
     let tx = audio::spawn(shared.clone(), cfg.clone());
     let quit_flag = Arc::new(AtomicBool::new(false));
-    let bus = hotkeys::Bus::new();
 
     tx.send(Cmd::Apply).ok(); // apply saved settings immediately
     tray::spawn(
@@ -98,6 +106,9 @@ fn main() -> eframe::Result<()> {
         "Bilano",
         options,
         Box::new(move |cc| {
+            if let Err(err) = volume_keys::remove_raw_keyboard_registration() {
+                bus.set_error(format!("Couldn't prepare keyboard volume keys: {err}"));
+            }
             Ok(Box::new(App::new(
                 cc,
                 tx,
@@ -124,6 +135,8 @@ struct App {
     capturing: Option<hotkeys::Action>,
     /// Why the last rebind attempt didn't take, shown under the hotkey row.
     hotkey_note: Option<String>,
+    knob_binding_draft: [String; 3],
+    knob_binding_note: Option<String>,
 }
 
 impl App {
@@ -143,6 +156,8 @@ impl App {
             egui::ColorImage::from_rgba_unmultiplied([48, 48], &icon::rgba(48)),
             egui::TextureOptions::LINEAR,
         );
+        let knob_binding_draft = cfg.lock().map(|c| c.knob_bindings.clone())
+            .unwrap_or_else(|_| hotkeys::default_knob_bindings());
         App {
             tx,
             shared,
@@ -156,6 +171,8 @@ impl App {
             hide_ticks: if start_hidden { 3 } else { 0 },
             capturing: None,
             hotkey_note: None,
+            knob_binding_draft,
+            knob_binding_note: None,
         }
     }
 
@@ -223,26 +240,30 @@ impl App {
 
     fn set_autostart(&self, on: bool) {
         if let Ok(mut c) = self.cfg.lock() {
-            c.autostart = on;
-            c.save();
+            match set_autostart_reg(on) {
+                Ok(()) => {
+                    c.autostart = on;
+                    c.save();
+                }
+                Err(err) => self.bus.set_error(format!("Couldn't change Start with Windows: {err}")),
+            }
         }
-        set_autostart_reg(on);
     }
 
-    /// (exe, active) rows: live apps merged with any app that has saved settings.
-    fn rows(&self) -> Vec<(String, bool)> {
-        let mut map: BTreeMap<String, bool> = BTreeMap::new();
+    /// Merge detected apps with any app that has saved settings.
+    fn rows(&self) -> Vec<audio::AppInfo> {
+        let mut map = BTreeMap::new();
         if let Ok(live) = self.shared.apps.lock() {
             for a in live.iter() {
-                map.insert(a.exe.clone(), a.active);
+                map.insert(a.exe.clone(), a.clone());
             }
         }
         if let Ok(c) = self.cfg.lock() {
             for exe in c.known_apps() {
-                map.entry(exe).or_insert(false);
+                map.entry(exe.clone()).or_insert_with(|| audio::AppInfo::remembered(exe));
             }
         }
-        map.into_iter().collect()
+        map.into_values().collect()
     }
 
     // --- global hotkeys ---
@@ -317,6 +338,13 @@ impl App {
             Err(reason) => self.hotkey_note = Some(reason.message()),
             Ok(()) => {
                 if let Ok(mut c) = self.cfg.lock() {
+                    let key = hotkeys::parse(&binding).expect("validated shortcut");
+                    if c.keyboard_knob && c.knob_bindings.iter().any(|other| {
+                        hotkeys::parse_knob_binding(other).is_some_and(|other| other.id() == key.id())
+                    }) {
+                        self.hotkey_note = Some("Already used by the remapped knob.".into());
+                        return;
+                    }
                     c.set_hotkey(action, &binding);
                     c.save();
                 }
@@ -327,7 +355,75 @@ impl App {
         }
     }
 
-    /// The hotkey line: the three bindings, each clickable to rebind in place.
+    fn hotkey_chip(&mut self, ui: &mut egui::Ui, action: hotkeys::Action, label: &str) {
+        let live = self.capturing == Some(action);
+        let (text, fill, fg) = if live {
+            ("press keys…", BLUE, Color32::WHITE)
+        } else {
+            (label, Color32::from_gray(38), Color32::from_gray(185))
+        };
+        let chip = ui.add(
+            egui::Button::new(RichText::new(text).size(10.0).color(fg))
+                .fill(fill)
+                .min_size(vec2(0.0, 18.0)),
+        );
+        if chip.clicked() {
+            if live {
+                self.stop_capture();
+            } else {
+                self.start_capture(action);
+            }
+        }
+        chip.on_hover_text(format!("Click to change the {} shortcut", action.label()));
+    }
+
+    fn advanced_knob(&mut self, ui: &mut egui::Ui, mut enabled: bool) {
+        egui::CollapsingHeader::new("Advanced knob").show(ui, |ui| {
+            let toggle = ui.checkbox(&mut enabled, "Remapped knob");
+            egui::Grid::new("remapped_knob_bindings").show(ui, |ui| {
+                for (label, draft) in hotkeys::KNOB_BINDING_LABELS.into_iter().zip(&mut self.knob_binding_draft) {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(draft).desired_width(105.0));
+                    ui.end_row();
+                }
+            });
+            ui.label(RichText::new("Function keys or shortcuts, such as F16 or Ctrl+F16.").size(10.0));
+            let (apply, reset) = ui.horizontal(|ui| {
+                (ui.small_button("Apply").clicked(), ui.small_button("Reset defaults").clicked())
+            }).inner;
+            if reset {
+                self.knob_binding_draft = hotkeys::default_knob_bindings();
+            }
+            if toggle.changed() || apply || reset {
+                self.stop_capture();
+                self.knob_binding_note = None;
+                if let Ok(mut c) = self.cfg.lock() {
+                    let draft = if apply || reset { &self.knob_binding_draft } else { &c.knob_bindings };
+                    let validated = if enabled || apply || reset {
+                        c.validate_knob_bindings(draft)
+                    } else {
+                        Ok(c.knob_bindings.clone())
+                    };
+                    match validated {
+                        Ok(bindings) => {
+                            if apply || reset {
+                                self.knob_binding_draft = bindings.clone();
+                                c.knob_bindings = bindings;
+                            }
+                            c.keyboard_knob = enabled;
+                            c.save();
+                        }
+                        Err(message) => self.knob_binding_note = Some(message),
+                    }
+                }
+            }
+            if let Some(note) = &self.knob_binding_note {
+                ui.label(RichText::new(note).size(10.0).color(AMBER));
+            }
+        });
+    }
+
+    /// The hotkey line: each binding is clickable to rebind in place.
     fn hotkey_row(&mut self, ui: &mut egui::Ui) {
         // Registration only happens on the tray thread, so a refused combo
         // reaches us here rather than at the moment of the key press.
@@ -336,13 +432,23 @@ impl App {
         }
         self.read_capture(ui.ctx());
 
-        let (labels, customised) = match self.cfg.lock() {
+        let (
+            labels,
+            customised,
+            keyboard_knob,
+            mut volume_mode,
+            mut knob_press_mutes,
+            mut knob_step,
+            mix_muted,
+        ) = match self.cfg.lock() {
             Ok(c) => (
-                hotkeys::Action::ALL
-                    .iter()
-                    .map(|a| hotkeys::pretty(&c.hotkey(*a)))
-                    .collect::<Vec<_>>(),
+                hotkeys::Action::ALL.map(|a| hotkeys::pretty(&c.hotkey(a))),
                 c.hotkeys_customised(),
+                c.keyboard_knob,
+                c.volume_key_mode(),
+                c.knob_press_mutes,
+                c.knob_step_percent(),
+                c.mix_muted,
             ),
             Err(_) => return,
         };
@@ -350,31 +456,8 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for (i, action) in hotkeys::Action::ALL.iter().enumerate() {
-                    let live = self.capturing == Some(*action);
-                    let text = if live {
-                        "press keys…".to_string()
-                    } else {
-                        labels[i].clone()
-                    };
-                    let (fill, fg) = if live {
-                        (BLUE, Color32::WHITE)
-                    } else {
-                        (Color32::from_gray(38), Color32::from_gray(185))
-                    };
-                    let chip = ui.add(
-                        egui::Button::new(RichText::new(text).size(10.0).color(fg))
-                            .fill(fill)
-                            .min_size(vec2(0.0, 18.0)),
-                    );
-                    if chip.clicked() {
-                        if live {
-                            self.stop_capture();
-                        } else {
-                            self.start_capture(*action);
-                        }
-                    }
-                    chip.on_hover_text(format!("Click to change the {} shortcut", action.label()));
+                for (action, label) in hotkeys::Action::ALL.into_iter().zip(&labels) {
+                    self.hotkey_chip(ui, action, label);
                     ui.label(
                         RichText::new(action.label())
                             .size(10.0)
@@ -401,9 +484,62 @@ impl App {
                         }
                         self.hotkey_note = None;
                     }
-                    reset.on_hover_text("Put all three shortcuts back to their defaults");
+                    reset.on_hover_text("Restore the default shortcuts");
                 }
             });
+
+            ui.horizontal_wrapped(|ui| {
+                let previous_mode = volume_mode;
+                egui::ComboBox::from_id_salt("volume_key_mode")
+                    .selected_text(RichText::new(format!("Volume keys · {}", volume_mode.label())).size(10.0))
+                    .width(112.0)
+                    .show_ui(ui, |ui| {
+                        for mode in VolumeKeyMode::ALL {
+                            ui.selectable_value(&mut volume_mode, mode, mode.label());
+                        }
+                    }).response.on_hover_text(
+                        "Choose what the knob normally controls. Hold Ctrl to switch between Windows and Bilano in either First mode.",
+                    );
+                let press = ui.checkbox(&mut knob_press_mutes, RichText::new("Knob press mutes").size(10.0))
+                    .on_hover_text("Press the knob to mute or unmute when checked, or to center the mix when unchecked.");
+                if volume_mode != previous_mode || press.changed() {
+                    self.stop_capture();
+                    self.hotkey_note = None;
+                    if let Ok(mut c) = self.cfg.lock() {
+                        c.set_volume_key_mode(volume_mode);
+                        c.knob_press_mutes = knob_press_mutes;
+                        c.save();
+                    }
+                }
+                if mix_muted && ui.small_button("Unmute mix").clicked() {
+                    if let Ok(mut c) = self.cfg.lock() {
+                        c.mix_muted = false;
+                    }
+                    self.apply();
+                }
+            });
+
+            if volume_mode != VolumeKeyMode::WindowsOnly || keyboard_knob {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Knob step").size(10.0));
+                    let step = ui
+                        .add(
+                            egui::DragValue::new(&mut knob_step)
+                                .range(KNOB_STEP_PERCENT_RANGE)
+                                .suffix("%")
+                                .update_while_editing(false),
+                        )
+                        .on_hover_text("Mix change per notch in either knob mode. Click to type or drag to adjust.");
+                    if step.changed() {
+                        if let Ok(mut c) = self.cfg.lock() {
+                            c.knob_step_percent = knob_step;
+                            c.save();
+                        }
+                    }
+                });
+            }
+
+            self.advanced_knob(ui, keyboard_knob);
 
             if self.capturing.is_some() {
                 ui.label(
@@ -418,7 +554,7 @@ impl App {
     }
 
     /// Render one group section: a header + its app rows (or an empty hint).
-    fn section(&self, ui: &mut egui::Ui, title: &str, color: Color32, is_chat: bool, rows: &[(String, bool)]) {
+    fn section(&self, ui: &mut egui::Ui, title: &str, color: Color32, is_chat: bool, rows: &[audio::AppInfo]) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).size(11.0).strong().color(color));
             ui.label(RichText::new(format!("· {}", rows.len())).size(11.0).color(Color32::from_gray(110)));
@@ -432,10 +568,11 @@ impl App {
                     .color(Color32::from_gray(95)),
             );
         } else {
-            for (exe, active) in rows {
+            for app in rows {
+                let exe = &app.exe;
                 let trim = self.trim_of(exe);
                 let muted = self.is_muted(exe);
-                let act = app_row(ui, exe, *active, is_chat, trim, muted);
+                let act = app_row(ui, app, is_chat, trim, muted);
                 if act.forget {
                     // Drops the row entirely, so don't also act on this frame's
                     // other inputs, which would write the app straight back in.
@@ -484,7 +621,7 @@ impl eframe::App for App {
         let rows = self.rows();
         let chat_set = self.cfg.lock().map(|c| c.chat_set()).unwrap_or_default();
         let (chat_rows, game_rows): (Vec<_>, Vec<_>) =
-            rows.into_iter().partition(|(exe, _)| chat_set.contains(exe));
+            rows.into_iter().partition(|app| chat_set.contains(&app.exe));
 
         // ---- Compact footer, pinned to the bottom (so the app list fills the rest) ----
         egui::TopBottomPanel::bottom("footer")
@@ -630,9 +767,12 @@ struct RowAction {
 /// row exists only because its settings are saved. Such a row is drawn greyed
 /// out (see `faded`); it stays fully interactive, so a trim can be pre-set or
 /// cleared before the app next starts.
-fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32, muted: bool) -> RowAction {
+fn app_row(ui: &mut egui::Ui, app: &audio::AppInfo, is_chat: bool, trim: f32, muted: bool) -> RowAction {
     let mut act = RowAction::default();
+    let exe = app.exe.as_str();
+    let active = app.active;
     let idle = !active;
+    let display_name = app.label.as_str();
     egui::Frame::none()
         .fill(if idle { ROW_BG_IDLE } else { ROW_BG })
         .rounding(7.0_f32)
@@ -643,12 +783,14 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                 let dot_col = if active { GREEN } else { Color32::from_gray(72) };
                 ui.label(RichText::new("●").size(9.0).color(dot_col));
                 let name = ui.label(
-                    RichText::new(exe)
+                    RichText::new(display_name)
                         .size(13.0)
                         .color(faded(Color32::from_gray(225), idle)),
                 );
                 if idle {
-                    name.on_hover_text("Not running. Settings saved.");
+                    name.on_hover_text(format!("{exe}\nNot running. Settings saved."));
+                } else {
+                    name.on_hover_text(exe);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (bg, fg, label, other) = if is_chat {
@@ -679,7 +821,7 @@ fn app_row(ui: &mut egui::Ui, exe: &str, active: bool, is_chat: bool, trim: f32,
                         }
                         x.on_hover_text(format!(
                             "Forget {}: clears its saved volume, mute and group",
-                            exe
+                            display_name
                         ));
                     }
                 });
@@ -888,36 +1030,43 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Bilano";
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE: PCWSTR = w!("Bilano");
 /// Pre-2.0 Run entry, named for the old product and pointing at `chatmix.exe`.
-const LEGACY_RUN_VALUE: &str = "ChatMix";
+const LEGACY_RUN_VALUE: PCWSTR = w!("ChatMix");
 
-/// Toggle the HKCU Run entry via reg.exe (no extra crate/feature needed).
-fn set_autostart_reg(on: bool) {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => return,
-    };
-    let mut cmd = std::process::Command::new("reg");
-    if on {
-        // Quote the path (may contain spaces) and pass --tray so login starts hidden.
-        let value = format!("\"{}\" --tray", exe);
-        cmd.args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f"]);
-    } else {
-        cmd.args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
+fn set_autostart_reg(on: bool) -> Result<(), String> {
+    if !on {
+        return delete_autostart_value(RUN_VALUE);
     }
-    let _ = cmd.output();
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    // Keep the native path intact and quote it so an earlier path component
+    // containing a space cannot be interpreted as an executable.
+    let value: Vec<u16> = std::iter::once(u16::from(b'"'))
+        .chain(exe.as_os_str().encode_wide())
+        .chain("\" --tray\0".encode_utf16())
+        .collect();
+    let bytes = std::mem::size_of_val(value.as_slice()) as u32;
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ.0, Some(value.as_ptr().cast()), bytes)
+            .ok().map_err(|err| err.to_string())
+    }
+}
+
+fn delete_autostart_value(name: PCWSTR) -> Result<(), String> {
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name) };
+    match status {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+        _ => status.ok().map_err(|err| err.to_string()),
+    }
 }
 
 /// Repair autostart after the 2.0 rename: the old entry points at `chatmix.exe`,
 /// which no longer exists, so drop it and re-register under the current name and
 /// path if the user still wants autostart. Runs once, right after the config moves.
-fn migrate_autostart_reg(enabled: bool) {
-    let _ = std::process::Command::new("reg")
-        .args(["delete", RUN_KEY, "/v", LEGACY_RUN_VALUE, "/f"])
-        .output(); // no-op if the value was never there
+fn migrate_autostart_reg(enabled: bool) -> Result<(), String> {
     if enabled {
-        set_autostart_reg(true);
+        set_autostart_reg(true)?;
     }
+    delete_autostart_value(LEGACY_RUN_VALUE)
 }

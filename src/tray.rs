@@ -4,7 +4,7 @@
 //! Quit / Show / hotkeys / tray-tagging must all live here to work while the
 //! app is tucked in the tray (e.g. mid-game).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -22,10 +22,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, SW_HIDE, SW_SHOW,
 };
 
-use crate::audio::{Cmd, Shared};
-use crate::config::Config;
-use crate::hotkeys::{self, Action};
+use crate::audio::{AppInfo, Cmd, Shared};
+use crate::config::{Config, VolumeKeyMode};
+use crate::hotkeys::{self, Action, MixAction};
 use crate::icon;
+use crate::volume_keys;
 
 const STEP: f32 = 0.1;
 const WINDOW_TITLE: PCWSTR = w!("Bilano");
@@ -58,7 +59,14 @@ struct MenuState {
     show: MenuId,
     quit: MenuId,
     tags: Vec<(MenuId, String)>,
-    sig: String,
+    apps: Vec<TagApp>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TagApp {
+    exe: String,
+    label: String,
+    chat: bool,
 }
 
 /// The hotkeys this thread currently holds registered with Windows.
@@ -68,8 +76,8 @@ struct MenuState {
 /// writes bindings to the config; `sync` notices and acts on them.
 #[derive(Default)]
 struct Keys {
-    /// What is registered right now: action, its binding, and the live hotkey.
-    live: Vec<(Action, String, HotKey)>,
+    /// What is registered right now: action and the live hotkey.
+    live: Vec<(MixAction, HotKey)>,
     /// The set of bindings we last acted on, so the common case (nothing
     /// changed) costs one string compare per tick instead of re-registering.
     /// This records what was *asked for*, not what succeeded, so a combo the OS
@@ -78,25 +86,33 @@ struct Keys {
 }
 
 impl Keys {
-    fn action_for(&self, id: u32) -> Option<Action> {
+    fn action_for(&self, id: u32) -> Option<MixAction> {
         self.live
             .iter()
-            .find(|(_, _, hk)| hk.id() == id)
-            .map(|(a, _, _)| *a)
+            .find(|(_, hk)| hk.id() == id)
+            .map(|(action, _)| *action)
     }
 
     /// Bring registration in line with the config (or release everything while
     /// the window is capturing a new combo). Cheap and safe to call every tick.
     fn sync(&mut self, mgr: &GlobalHotKeyManager, cfg: &Arc<Mutex<Config>>, bus: &Arc<hotkeys::Bus>) {
         let capturing = bus.capturing.load(Ordering::SeqCst);
-        let want: Vec<(Action, String)> = if capturing {
+        let want: Vec<(MixAction, String)> = if capturing {
             Vec::new()
         } else {
             let c = match cfg.lock() {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            Action::ALL.iter().map(|a| (*a, c.hotkey(*a))).collect()
+            let mut bindings: Vec<_> = Action::ALL
+                .into_iter()
+                .map(|a| (MixAction::Shortcut(a), c.hotkey(a)))
+                .collect();
+            if c.keyboard_knob {
+                bindings.extend(hotkeys::KNOB_BINDINGS.into_iter().zip(&c.knob_bindings)
+                    .map(|((action, _), binding)| (action, binding.clone())));
+            }
+            bindings
         };
 
         let sig = want
@@ -108,14 +124,25 @@ impl Keys {
             return;
         }
 
-        for (_, _, hk) in self.live.drain(..) {
+        for (_, hk) in self.live.drain(..) {
             let _ = mgr.unregister(hk);
         }
 
         for (action, binding) in want {
-            let parsed = hotkeys::parse_or_default(&binding, action);
-            if mgr.register(parsed).is_ok() {
-                self.live.push((action, binding, parsed));
+            let (parsed, label) = match action {
+                MixAction::Shortcut(action) => (hotkeys::parse_or_default(&binding, action), action.label()),
+                _ => {
+                    let Some(parsed) = hotkeys::parse_knob_binding(&binding) else {
+                        bus.set_error(format!("Invalid remapped knob binding: {binding}"));
+                        continue;
+                    };
+                    (parsed, "Remapped knob")
+                }
+            };
+            if !self.live.iter().any(|(_, registered)| registered.id() == parsed.id())
+                && mgr.register(parsed).is_ok()
+            {
+                self.live.push((action, parsed));
                 continue;
             }
 
@@ -129,9 +156,9 @@ impl Keys {
             // away a choice the user made on purpose. Better to show it as set
             // but not working, with the reason.
             bus.set_error(format!(
-                "{} is taken by another app, so the {} shortcut isn't active. Pick another.",
+                "Couldn't register {} for {}. Check whether another app is using it.",
                 hotkeys::pretty(&binding),
-                action.label()
+                label
             ));
         }
 
@@ -163,8 +190,10 @@ pub fn spawn(
         let mut keys = Keys::default();
         keys.sync(&hk, &cfg, &bus);
 
-        let mut ms = rebuild(tray.as_ref().unwrap(), &shared, &cfg);
+        let mut ms = rebuild(tray.as_ref().unwrap(), tag_apps(&shared, &cfg));
         let mut msg = MSG::default();
+        let mut volume_requested = VolumeKeyMode::WindowsOnly;
+        let mut volume_hook = None;
 
         loop {
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
@@ -183,7 +212,7 @@ pub fn spawn(
                     ms.tags.iter().find(|(id, _)| *id == ev.id).cloned()
                 {
                     toggle_chat(&cfg, &tx, &exe);
-                    ms = rebuild(tray.as_ref().unwrap(), &shared, &cfg);
+                    ms = rebuild(tray.as_ref().unwrap(), tag_apps(&shared, &cfg));
                 }
             }
 
@@ -202,11 +231,29 @@ pub fn spawn(
                 if ev.state != HotKeyState::Pressed {
                     continue;
                 }
-                match keys.action_for(ev.id) {
-                    Some(Action::Chat) => adjust_mix(&cfg, &tx, Some(-STEP)),
-                    Some(Action::Game) => adjust_mix(&cfg, &tx, Some(STEP)),
-                    Some(Action::Center) => adjust_mix(&cfg, &tx, None),
-                    None => {}
+                if let Some(action) = keys.action_for(ev.id) {
+                    adjust_mix(&cfg, &tx, [action]);
+                }
+            }
+            let want_volume = cfg.lock().map_or(VolumeKeyMode::WindowsOnly, |c| c.volume_key_mode());
+            if want_volume != volume_requested {
+                volume_requested = want_volume;
+                drop(volume_hook.take());
+                volume_hook = if want_volume != VolumeKeyMode::WindowsOnly {
+                    match volume_keys::Listener::start(want_volume == VolumeKeyMode::WindowsFirst) {
+                        Ok(hook) => Some(hook),
+                        Err(err) => {
+                            bus.set_error(format!("Couldn't capture Windows volume keys: {err}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+            }
+            if let Some(hook) = &volume_hook {
+                if let Ok(first) = hook.actions.try_recv() {
+                    adjust_mix(&cfg, &tx, std::iter::once(first).chain(hook.actions.try_iter()));
                 }
             }
 
@@ -215,6 +262,7 @@ pub fn spawn(
             keys.sync(&hk, &cfg, &bus);
 
             if want_quit {
+                drop(volume_hook.take());
                 tx.send(Cmd::Quit).ok(); // engine restores every app to full
                 thread::sleep(Duration::from_millis(250));
                 drop(tray.take()); // Drop -> NIM_DELETE removes the tray icon cleanly
@@ -222,9 +270,9 @@ pub fn spawn(
             }
 
             // Keep the tray tagging menu in sync as apps start/stop.
-            let sig = signature(&shared, &cfg);
-            if sig != ms.sig {
-                ms = rebuild(tray.as_ref().unwrap(), &shared, &cfg);
+            let apps = tag_apps(&shared, &cfg);
+            if apps != ms.apps {
+                ms = rebuild(tray.as_ref().unwrap(), apps);
             }
 
             thread::sleep(Duration::from_millis(30));
@@ -232,35 +280,28 @@ pub fn spawn(
     });
 }
 
-fn merged_names(shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>) -> Vec<String> {
-    let mut set: BTreeSet<String> = shared
+fn tag_apps(shared: &Shared, cfg: &Mutex<Config>) -> Vec<TagApp> {
+    let chat = cfg.lock().map(|c| c.chat_set()).unwrap_or_default();
+    let mut labels: BTreeMap<_, _> = shared
         .apps
         .lock()
-        .map(|g| g.iter().map(|a| a.exe.clone()).collect())
+        .map(|g| {
+            g.iter()
+                .filter(|app| app.active || chat.contains(&app.exe))
+                .map(|app| (app.exe.clone(), app.label.clone()))
+                .collect()
+        })
         .unwrap_or_default();
-    if let Ok(c) = cfg.lock() {
-        for exe in &c.chat {
-            set.insert(exe.to_lowercase());
-        }
+    for exe in &chat {
+        labels.entry(exe.clone()).or_insert_with(|| AppInfo::remembered(exe.clone()).label);
     }
-    set.into_iter().collect()
+    labels
+        .into_iter()
+        .map(|(exe, label)| TagApp { chat: chat.contains(&exe), exe, label })
+        .collect()
 }
 
-fn signature(shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>) -> String {
-    let chat = cfg.lock().map(|c| c.chat_set()).unwrap_or_default();
-    let mut s = String::new();
-    for n in merged_names(shared, cfg) {
-        s.push_str(&n);
-        s.push(if chat.contains(&n) { '1' } else { '0' });
-        s.push('|');
-    }
-    s
-}
-
-fn rebuild(tray: &TrayIcon, shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>) -> MenuState {
-    let names = merged_names(shared, cfg);
-    let chat = cfg.lock().map(|c| c.chat_set()).unwrap_or_default();
-
+fn rebuild(tray: &TrayIcon, apps: Vec<TagApp>) -> MenuState {
     let menu = Menu::new();
     let show = MenuItem::new("Open Bilano", true, None);
     menu.append(&show).ok();
@@ -269,9 +310,18 @@ fn rebuild(tray: &TrayIcon, shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>) -> M
         .ok();
 
     let mut tags = Vec::new();
-    for exe in &names {
-        let item = CheckMenuItem::new(exe.as_str(), true, chat.contains(exe), None);
-        tags.push((item.id().clone(), exe.clone()));
+    let mut counts = HashMap::new();
+    for app in &apps {
+        *counts.entry(app.label.as_str()).or_insert(0) += 1;
+    }
+    for app in &apps {
+        let label = if counts[app.label.as_str()] > 1 {
+            format!("{} ({})", app.label, app.exe)
+        } else {
+            app.label.clone()
+        };
+        let item = CheckMenuItem::new(label.replace('&', "&&"), true, app.chat, None);
+        tags.push((item.id().clone(), app.exe.clone()));
         menu.append(&item).ok();
     }
 
@@ -283,7 +333,7 @@ fn rebuild(tray: &TrayIcon, shared: &Arc<Shared>, cfg: &Arc<Mutex<Config>>) -> M
         show: show.id().clone(),
         quit: quit.id().clone(),
         tags,
-        sig: signature(shared, cfg),
+        apps,
     };
     tray.set_menu(Some(Box::new(menu)));
     ms
@@ -298,14 +348,68 @@ fn toggle_chat(cfg: &Arc<Mutex<Config>>, tx: &Sender<Cmd>, exe: &str) {
     tx.send(Cmd::Apply).ok();
 }
 
-/// `Some(delta)` nudges the mix; `None` re-centers.
-fn adjust_mix(cfg: &Arc<Mutex<Config>>, tx: &Sender<Cmd>, delta: Option<f32>) {
-    if let Ok(mut c) = cfg.lock() {
-        c.mix = match delta {
-            Some(d) => (c.mix + d).clamp(-1.0, 1.0),
-            None => 0.0,
-        };
-        c.save();
+/// Apply input in order and save once per batch of knob detents.
+fn adjust_mix(cfg: &Arc<Mutex<Config>>, tx: &Sender<Cmd>, actions: impl IntoIterator<Item = MixAction>) {
+    let Ok(mut c) = cfg.lock() else { return };
+    let previous_mix = c.mix;
+    let previous_mute = c.mix_muted;
+    for action in actions {
+        apply_action(&mut c, action);
     }
+    if c.mix != previous_mix {
+        c.save();
+    } else if c.mix_muted == previous_mute {
+        return;
+    }
+    drop(c);
     tx.send(Cmd::Apply).ok();
+}
+
+fn apply_action(c: &mut Config, action: MixAction) {
+    let knob_step = f32::from(c.knob_step_percent()) / 100.0;
+    match action {
+        MixAction::Shortcut(Action::Chat) => c.mix = (c.mix - STEP).clamp(-1.0, 1.0),
+        MixAction::Shortcut(Action::Game) => c.mix = (c.mix + STEP).clamp(-1.0, 1.0),
+        MixAction::Shortcut(Action::Center) => c.mix = 0.0,
+        MixAction::KnobLeft => c.mix = (c.mix - knob_step).clamp(-1.0, 1.0),
+        MixAction::KnobRight => c.mix = (c.mix + knob_step).clamp(-1.0, 1.0),
+        MixAction::KnobPress => c.press_knob(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_knob_steps_are_two_percent_and_stop_at_the_end_of_the_dial() {
+        let mut c = Config::default();
+        apply_action(&mut c, MixAction::KnobRight);
+        assert_eq!(c.mix, 0.02);
+        apply_action(&mut c, MixAction::KnobLeft);
+        assert_eq!(c.mix, 0.0);
+
+        c.mix = 0.995;
+        apply_action(&mut c, MixAction::KnobRight);
+        assert_eq!(c.mix, 1.0);
+    }
+
+    #[test]
+    fn custom_step_changes_knob_turns_and_preserves_ten_percent_shortcuts() {
+        let mut c = Config {
+            knob_step_percent: 5,
+            ..Config::default()
+        };
+        apply_action(&mut c, MixAction::KnobRight);
+        assert_eq!(c.mix, 0.05);
+        apply_action(&mut c, MixAction::KnobLeft);
+        assert_eq!(c.mix, 0.0);
+        apply_action(&mut c, MixAction::Shortcut(Action::Game));
+        assert_eq!(c.mix, 0.1);
+
+        c.knob_step_percent = 0;
+        assert_eq!(c.knob_step_percent(), 1);
+        c.knob_step_percent = u8::MAX;
+        assert_eq!(c.knob_step_percent(), 100);
+    }
 }

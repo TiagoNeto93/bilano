@@ -6,6 +6,32 @@ download: what changed for them, not which commits landed.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-11-30
+
+### Added
+
+- **Use a keyboard knob to adjust the mix.** Choose **Windows first** or
+  **Bilano first**, then hold Ctrl to switch what the knob controls. Turn left for Chat,
+  right for Game, and press to center. Enable **Knob press mutes** to have a press
+  mute or unmute the mix. **Advanced knob** lets you change the remapped bindings,
+  which default to F13, F14 and F15.
+- Knob turns default to 2% per notch. Adjust **Knob step** to change it for both
+  knob modes.
+
+### Changed
+
+- The app list and tray menu use names from Windows file details when available.
+  Apps without a name in their file details get a readable label from the filename.
+  Hover an app to see its executable filename.
+
+### Security
+
+- Updated Rust dependencies for known security advisories.
+- Start with Windows now writes to the Windows registry directly.
+- The web demo restricts script execution and verifies its page-counter script.
+- Releases validate the version tag against the source version and release notes
+  before packaging.
+
 ## [2.2.0] - 2026-08-14
 
 ### Added
@@ -124,7 +150,10 @@ Two things to do by hand:
 1.4.1 and before predate the public repository: the balance dial itself, global
 hotkeys, the tray icon, and "Start with Windows".
 
-[Unreleased]: https://github.com/TiagoNeto93/bilano/compare/v2.0.2...HEAD
+[Unreleased]: https://github.com/TiagoNeto93/bilano/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/TiagoNeto93/bilano/compare/v2.2.0...v2.3.0
+[2.2.0]: https://github.com/TiagoNeto93/bilano/compare/v2.1.0...v2.2.0
+[2.1.0]: https://github.com/TiagoNeto93/bilano/compare/v2.0.2...v2.1.0
 [2.0.2]: https://github.com/TiagoNeto93/bilano/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/TiagoNeto93/bilano/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/TiagoNeto93/bilano/compare/v1.7.0...v2.0.0

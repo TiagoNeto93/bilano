@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-sF3mbE06YAY2xIHLVBT48T/PzrNGwohHlr+FZXt6YI0=' https://gc.zgo.at/count.js; style-src 'unsafe-inline'; img-src 'self' data: https://bilano.goatcounter.com/count; connect-src https://bilano.goatcounter.com/count; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bilano: one dial between your game and your friends</title>
 <meta name="description" content="A free 3 MB Windows app. One dial balances game audio against voice chat. No drivers, no installer.">
@@ -458,14 +459,20 @@ footer .two p:last-child{margin-bottom:0}
     mix = v; render();
   }
 
+  function escapeHTML(text) {
+    var entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    return text.replace(/[&<>"']/g, function (character) { return entities[character]; });
+  }
+
   function rowHTML(a, i) {
+    var exe = escapeHTML(a.exe);
     return '<div class="row' + (a.live ? '' : ' idle') + '"' +
         (a.live ? '' : ' title="Not running. Settings saved."') + '>' +
       '<div class="rline">' +
         '<span class="dot' + (a.live ? '' : ' idle') + '"></span>' +
-        '<span class="exe">' + a.exe + '</span>' +
+        '<span class="exe">' + exe + '</span>' +
         (a.live ? '' :
-          '<button class="forget" data-forget="' + i + '" title="Forget ' + a.exe +
+          '<button class="forget" data-forget="' + i + '" title="Forget ' + exe +
           ': clears its saved volume, mute and group">&times;</button>') +
         '<button class="chip ' + (a.chat ? 'isChat' : 'isGame') + '" data-chip="' + i + '" ' +
           'title="Move to ' + (a.chat ? 'Game' : 'Chat') + '">' + (a.chat ? 'CHAT' : 'GAME') + '</button>' +
@@ -578,9 +585,10 @@ footer .two p:last-child{margin-bottom:0}
 })();
 </script>
 
-<!-- Cookieless page counting. Protocol-relative src, so this only fires over
-     http(s). Opening the file locally will not register a hit. -->
+<!-- Cookieless page counting. Recheck the integrity hash when updating count.js. -->
 <script data-goatcounter="https://bilano.goatcounter.com/count"
-        async src="//gc.zgo.at/count.js"></script>
+        async src="https://gc.zgo.at/count.js"
+        integrity="sha384-2UjvVpptg4JlEVgJI2PdscrjOjPcil/4F1ZvIMJ81CShQnEDSlPI+l4PfogvTLYi"
+        crossorigin="anonymous"></script>
 </body>
 </html>

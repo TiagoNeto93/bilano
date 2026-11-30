@@ -11,6 +11,8 @@
 //! newly-started apps. All COM work happens on the engine thread.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -42,7 +44,14 @@ pub enum Group {
 #[derive(Clone, Debug)]
 pub struct AppInfo {
     pub exe: String, // lowercased basename, e.g. "discord.exe"
+    pub label: String,
     pub active: bool,
+}
+
+impl AppInfo {
+    pub fn remembered(exe: String) -> Self {
+        Self { label: display_name(&exe), exe, active: false }
+    }
 }
 
 /// Shared read-side state the UI can observe.
@@ -104,6 +113,7 @@ fn effective(mix: f32, g: Group, trim: f32, muted: bool) -> f32 {
 /// (slower) COM enumeration runs.
 struct Snapshot {
     mix: f32,
+    mix_muted: bool,
     chat: HashSet<String>,
     volume: HashMap<String, f32>,
     muted: HashSet<String>,
@@ -113,10 +123,21 @@ impl Snapshot {
     fn of(cfg: &Config) -> Self {
         Snapshot {
             mix: cfg.mix,
+            mix_muted: cfg.mix_muted,
             chat: cfg.chat_set(),
             volume: cfg.volume.clone(),
             muted: cfg.muted_set(),
         }
+    }
+
+    fn amplitude(&self, exe: &str) -> f32 {
+        let group = if self.chat.contains(exe) {
+            Group::Chat
+        } else {
+            Group::Game
+        };
+        let trim = self.volume.get(exe).copied().unwrap_or(1.0);
+        effective(self.mix, group, trim, self.mix_muted || self.muted.contains(exe))
     }
 }
 
@@ -134,6 +155,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>) -> Sender<Cmd> {
                 }
             };
 
+        let mut names = HashMap::new();
         loop {
             let quitting = match rx.recv_timeout(Duration::from_millis(1000)) {
                 Ok(Cmd::Apply) => false,
@@ -147,8 +169,24 @@ pub fn spawn(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>) -> Sender<Cmd> {
                 Err(_) => continue,
             };
 
-            if let Ok(apps) = apply(&enumr, &snap, quitting) {
+            if let Ok(mut apps) = apply(&enumr, &snap, quitting, &mut names) {
                 if let Ok(mut guard) = shared.apps.lock() {
+                    let live: HashSet<_> = apps.iter().map(|app| app.exe.as_str()).collect();
+                    let remembered: Vec<_> = guard
+                        .iter()
+                        .filter(|app| {
+                            (snap.chat.contains(&app.exe)
+                                || snap.volume.contains_key(&app.exe)
+                                || snap.muted.contains(&app.exe))
+                                && !live.contains(app.exe.as_str())
+                        })
+                        .cloned()
+                        .map(|mut app| {
+                            app.active = false;
+                            app
+                        })
+                        .collect();
+                    apps.extend(remembered);
                     *guard = apps;
                 }
             }
@@ -165,13 +203,19 @@ pub fn spawn(shared: Arc<Shared>, cfg: Arc<Mutex<Config>>) -> Sender<Cmd> {
 
 /// Enumerate sessions, apply the gain chain, and return the deduped app list.
 /// When `force_full` is set, every session is driven to 1.0 (used on quit).
-unsafe fn apply(enumr: &IMMDeviceEnumerator, snap: &Snapshot, force_full: bool) -> Result<Vec<AppInfo>> {
+unsafe fn apply(
+    enumr: &IMMDeviceEnumerator,
+    snap: &Snapshot,
+    force_full: bool,
+    names: &mut HashMap<OsString, String>,
+) -> Result<Vec<AppInfo>> {
     let device = enumr.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
     let sessions = manager.GetSessionEnumerator()?;
     let count = sessions.GetCount()?;
 
     let mut apps: Vec<AppInfo> = Vec::new();
+    let mut previous_names = std::mem::take(names);
 
     for i in 0..count {
         let ctrl = match sessions.GetSession(i) {
@@ -193,22 +237,18 @@ unsafe fn apply(enumr: &IMMDeviceEnumerator, snap: &Snapshot, force_full: bool) 
             continue; // system-sounds session; leave it alone
         }
 
-        let exe = match process_exe(pid) {
-            Some(name) => name.to_lowercase(),
+        let path = match process_path(pid) {
+            Some(path) => path,
             None => continue,
         };
+        let filename = path.to_string_lossy();
+        let filename = basename(&filename);
+        let exe = filename.to_lowercase();
 
         let amplitude = if force_full {
             1.0
         } else {
-            let group = if snap.chat.contains(&exe) {
-                Group::Chat
-            } else {
-                Group::Game
-            };
-            let trim = snap.volume.get(&exe).copied().unwrap_or(1.0);
-            let muted = snap.muted.contains(&exe);
-            effective(snap.mix, group, trim, muted)
+            snap.amplitude(&exe)
         };
 
         if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
@@ -219,7 +259,12 @@ unsafe fn apply(enumr: &IMMDeviceEnumerator, snap: &Snapshot, force_full: bool) 
         if let Some(existing) = apps.iter_mut().find(|a| a.exe == exe) {
             existing.active |= active;
         } else {
-            apps.push(AppInfo { exe, active });
+            let label = previous_names
+                .remove(&path)
+                .or_else(|| crate::app_names::from_executable(&path))
+                .unwrap_or_else(|| display_name(filename));
+            names.insert(path, label.clone());
+            apps.push(AppInfo { exe, label, active });
         }
     }
 
@@ -227,16 +272,15 @@ unsafe fn apply(enumr: &IMMDeviceEnumerator, snap: &Snapshot, force_full: bool) 
     Ok(apps)
 }
 
-/// Resolve a PID to its executable basename (e.g. "Discord.exe").
-unsafe fn process_exe(pid: u32) -> Option<String> {
+/// Resolve a PID to its executable path.
+unsafe fn process_path(pid: u32) -> Option<OsString> {
     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
     let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
     let _ = CloseHandle(handle);
     ok.ok()?;
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    Some(basename(&full).to_string())
+    Some(OsString::from_wide(&buf[..len as usize]))
 }
 
 /// Last path component (executable file name) of a Windows or Unix-style path.
@@ -244,9 +288,85 @@ fn basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// A display label derived from the executable basename used in saved settings.
+fn display_name(exe: &str) -> String {
+    let stem = exe
+        .rsplit_once('.')
+        .filter(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("exe"))
+        .map_or(exe, |(stem, _)| stem);
+    let mut label = String::with_capacity(stem.len());
+
+    for word in stem.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-') {
+        let prefix = word.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        let (text, number) = if prefix.ends_with(char::is_alphabetic) {
+            word.split_at(prefix.len())
+        } else {
+            (word, "")
+        };
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else { continue };
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.extend(first.to_uppercase());
+        let mut previous = first;
+        for ch in chars {
+            if previous.is_lowercase() && ch.is_uppercase() {
+                label.push(' ');
+            }
+            label.push(ch);
+            previous = ch;
+        }
+        if !number.is_empty() {
+            label.push(' ');
+            label.push_str(number);
+        }
+    }
+
+    if label.is_empty() {
+        exe.to_owned()
+    } else {
+        label
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_labels_format_basenames_without_changing_their_identity() {
+        for (exe, label) in [
+            ("discord.exe", "Discord"),
+            ("aion2.exe", "Aion 2"),
+            ("TextInputHost.exe", "Text Input Host"),
+            ("some-game_64.EXE", "Some Game 64"),
+            ("7zip.exe", "7zip"),
+            ("élan2.exe", "Élan 2"),
+            ("___.exe", "___.exe"),
+        ] {
+            assert_eq!(display_name(exe), label);
+        }
+    }
+
+    #[test]
+    fn muting_the_mix_silences_both_groups_and_restores_app_levels() {
+        let mut config = Config { mix: 0.3, ..Config::default() };
+        config.set_volume("discord.exe", 0.6);
+        config.set_muted("music.exe", true);
+        let before = Snapshot::of(&config);
+        config.mix_muted = true;
+        let muted = Snapshot::of(&config);
+        config.mix_muted = false;
+        let after = Snapshot::of(&config);
+
+        for exe in ["discord.exe", "game.exe"] {
+            assert!(before.amplitude(exe) > 0.0);
+            assert_eq!(muted.amplitude(exe), 0.0);
+            assert_eq!(after.amplitude(exe), before.amplitude(exe));
+        }
+        assert_eq!(after.amplitude("music.exe"), 0.0);
+    }
 
     #[test]
     fn group_level_center_and_extremes() {

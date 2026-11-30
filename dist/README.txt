@@ -30,6 +30,11 @@ HOW TO USE
      Ctrl+Alt+Left   -> toward Chat
      Ctrl+Alt+Right  -> toward Game
      Ctrl+Alt+Down   -> re-center
+- A keyboard knob can adjust the mix while Bilano is in the tray. Choose
+  "Windows first" or "Bilano first" under Volume keys, then hold Ctrl to
+  switch what the knob controls. "Windows only" keeps system volume as usual.
+- Knob step sets how far the mix moves per notch. Pressing the knob centers
+  the mix by default. Enable "Knob press mutes" to mute or unmute instead.
 - Closing the window hides it to the tray; use tray -> Quit to exit.
 - "Start with Windows" makes it launch on login.
 
